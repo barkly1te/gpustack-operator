@@ -130,7 +130,7 @@ spec:
       capacity: 1Gi
 ```
 
-For ordinary images with *`spec.sshPublicKey`*, the operator adds an `sshd` sidecar (`instance-ssh-server-image`
+By default, when *`spec.sshPublicKey`* is set the operator adds an `sshd` sidecar (`instance-ssh-server-image`
 `Setting`) that enters `main`'s namespaces. On accelerated workspaces, `sshd` requests
 `device.gpustack.ai/<manufacturer>.visibility` matching `main`'s card count so the device plugin
 grants narrow cgroup access to `main`'s allocated device or partition without extra quota
@@ -153,24 +153,86 @@ host address in *`status.accessAddresses`* (`instance-access-static-address` or
 
 ## Student root
 
-This lab feature is disabled by default. The worker reserves the `student/pytorch-dev` repository.
-Configure both values on **every worker replica** in the Operator chart. Replace the example with
-a verified registry digest for the student image and the exact personal GPUStack namespaces.
+In-container SSH is disabled by default. Only trusted administrators should set the worker
+environment, approve runtime images and manage access to personal namespaces. Apply the same
+settings to **every worker replica**. Both modes below check new launches, including restarts.
+Changing the settings leaves existing Pods, their SSH target ports and readiness checks intact.
+
+### Original registry images
+
+Use this mode to log into the workload container without rebuilding its image. Replace the
+example runtime digest with the verified SHA-256 digest of the SSH installer.
+
+```yaml
+worker:
+  env:
+    GPUSTACK_STUDENT_ROOT_NAMESPACES: "all-personal"
+    GPUSTACK_INSTANCE_SSH_REGISTRY: "registry.example:5000"
+    GPUSTACK_INSTANCE_SSH_RUNTIME: "registry.example:5000/tools/login@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+```
+
+The registry is an exact `host[:port]` without a scheme or path. The installer must come
+from the same registry by digest, without a tag. Workload images can use a tag or a digest.
+This mode requires `all-personal` and a `gpustack-user-<positive principal ID>` namespace.
+Other registries retain the default workflow. The reserved student repository follows the
+separate rules below.
+
+Request TCP 22 explicitly in *`spec.ports`* and reference the instance's own same-named
+`InstanceSSHPublicKey`. Other application ports are preserved. Leave port 2222 free for SSH.
+Without TCP 22, a key reference alone adds neither a sidecar nor an SSH installer for these
+images. Supply positive CPU, RAM and local storage limits after defaulting. Use CPU or whole
+cards. Privileged mode, RDMA, partitions, slices and additional volumes are rejected.
+
+Choose a single workspace mounted at `/workspace`.
+
+- A bounded ephemeral workspace uses `hostUsers: false`, which maps container UID 0 to a
+  nonzero UID outside the Pod. Stopping the instance removes the workspace.
+- A persistent workspace uses the ordinary SSH sidecar by default. To enable in-container
+  SSH with a claim in the instance's own namespace, explicitly set
+  `GPUSTACK_INSTANCE_SSH_PVC: "container"` alongside the values above. This leaves
+  `hostUsers` unset for volumes such as NFS that may lack user namespace support.
+
+**PVC mode omits UID remapping.** Check storage permissions, export isolation and root
+squashing before enabling it. Only files stored on the claim persist across Pod replacement.
+Packages installed under system paths such as `/usr` are lost.
+
+An init container with all capabilities dropped runs `/kb310-ssh install`. It writes only
+to the dedicated `/stage` volume and receives no keys or workspace. The main container mounts
+the executable read-only at `/run/kb310-bin/kb310-ssh` and reads the projected
+`/var/run/sshd-authorized-keys/authorized_keys` file.
+
+The command `tail -f /dev/null` becomes `kb310-ssh serve mapped`. For an entrypoint or custom
+command, a post-start hook runs `kb310-ssh start mapped` alongside the original program.
+The program must remain running. The PVC mode uses `container` in place of `mapped`.
+Application environment variables are preserved except for `NVIDIA_VISIBLE_DEVICES`, which is
+reserved for device assignment and set to `void` for CPU workloads.
+
+The main container runs as UID/GID 0 with the same capability limits and private namespaces
+as the student image below, subject to the PVC exception above. It receives no host paths
+or service account token. The NodePort Service forwards TCP 22 to 2222 when the listener
+is in the main container. A TCP probe checks that port before connection details appear.
+
+### Existing student images
+
+The worker reserves the `student/pytorch-dev` repository even when original registry images
+are enabled. Configure its approved digests and scope separately, using the same namespace
+setting as above when both modes are enabled.
 
 ```yaml
 worker:
   env:
     GPUSTACK_STUDENT_ROOT_IMAGE: "registry.example:5000/student/pytorch-dev@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    GPUSTACK_STUDENT_ROOT_NAMESPACES: "gpustack-user-12,gpustack-user-19"
+    GPUSTACK_STUDENT_ROOT_NAMESPACES: "all-personal"
 ```
 
-Both variables accept comma-separated entries without spaces. Each image must use
-`<registry>/student/pytorch-dev@sha256:<64 lowercase hex digits>`. Personal namespaces follow
-`gpustack-user-<principal ID>`. The worker rejects tags, wildcards, extra path prefixes and
-unapproved combinations for this repository. Other repositories retain the ordinary workflow.
+Use `all-personal` alone to enable the approved images for every existing and future
+`gpustack-user-<positive principal ID>` namespace. Organization and system namespaces remain
+excluded. To limit access to specific personal namespaces, use an exact comma-separated list
+such as `gpustack-user-12,gpustack-user-19`. An empty scope disables access.
 
-Only trusted administrators should manage the worker, namespace grants and approved digests.
-This feature does not restrict access to ordinary images through other GPUStack interfaces.
+Each entry in the comma-separated image list must use
+`<registry>/student/pytorch-dev@sha256:<64 lowercase hex digits>`. The worker rejects tags,
+wildcards, extra path prefixes and unapproved combinations for this repository.
 
 In the existing `Instance` API, select the exact image, reference an `InstanceSSHPublicKey` with
 the same name as the instance, and declare only `{name: SSH, protocol: TCP, port: 22}` in
@@ -192,6 +254,8 @@ read-only key file `/var/run/sshd-authorized-keys/authorized_keys` before starti
 OpenSSH on TCP 2222. These checks also prevent a normal launch on an older Operator. The
 NodePort Service forwards port 22 to 2222. A TCP readiness probe checks the listener.
 
+### Validation and rollout
+
 Run the fake-client checks on Linux with the repository's lazy linker setting.
 
 ```bash
@@ -203,9 +267,9 @@ nodes, inspect the live Pod and UID map, check key rejection and successful SSH 
 installation, then verify GPU assignment and cross-user network isolation separately.
 The local tests cannot establish those runtime properties.
 
-Admission and every new Pod launch check the worker grants. For rotation, list both approved
-digests during migration. Updating grants leaves running Pods intact. Stop affected instances
-before revoking access or downgrading the Operator and save any required files first.
+For a student image rotation, list both approved digests during migration. For an installer
+rotation, update the single runtime digest. Save any required files and stop affected instances
+before revoking access or downgrading the Operator.
 
 ## Private registries
 

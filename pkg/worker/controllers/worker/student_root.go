@@ -25,35 +25,52 @@ var (
 	studentNamespace  = regexp.MustCompile(`^gpustack-user-[1-9][0-9]*$`)
 )
 
-// ValidateStudentRoot checks the administrator's image and personal namespace grants and
-// the restricted student template. Ordinary images use the standard Instance policy.
+// ValidateStudentRoot checks the launch policy for both in-container SSH paths.
+// Ordinary sidecar and non-SSH workloads retain standard Instance admission.
 func ValidateStudentRoot(inst *workercore.Instance) *field.Error {
 	spec := &inst.Spec
-	if !studentRepository.MatchString(spec.Image) {
+	mode := instanceSSHModeFor(spec)
+	switch mode {
+	case sshSidecar, sshDisabled:
 		return nil
+	case sshStudentImage:
+		_, err := reference.Parse(spec.Image)
+		if err != nil || !studentImage.MatchString(spec.Image) ||
+			!slices.Contains(strings.Split(os.Getenv("GPUSTACK_STUDENT_ROOT_IMAGE"), ","), spec.Image) {
+			return field.Forbidden(field.NewPath("spec.image"), "student image requires an approved registry and SHA-256 digest")
+		}
+		if len(spec.Command) != 0 || len(spec.Env) != 0 {
+			return field.Forbidden(field.NewPath("spec"), "student root requires the image entrypoint and environment")
+		}
+		if len(spec.Ports) != 1 || !isInstanceSSHPort(spec.Ports[0]) || spec.Ports[0].Name != "SSH" {
+			return field.Forbidden(field.NewPath("spec.ports"), "student root requires only SSH on TCP port 22")
+		}
+		if spec.Volume.Persistent != nil {
+			return field.Forbidden(field.NewPath("spec.volume"), "student image requires an ephemeral workspace")
+		}
+	case sshMapped, sshContainer:
+		if denied := validateInstanceSSHImages(spec.Image); denied != nil {
+			return denied
+		}
+		if denied := validateInstanceSSHPorts(spec.Ports); denied != nil {
+			return denied
+		}
 	}
-	_, err := reference.Parse(spec.Image)
-	if err != nil || !studentImage.MatchString(spec.Image) ||
-		!slices.Contains(strings.Split(os.Getenv("GPUSTACK_STUDENT_ROOT_IMAGE"), ","), spec.Image) {
-		return field.Forbidden(field.NewPath("spec.image"), "student image requires an approved registry and SHA-256 digest")
-	}
+	scope := os.Getenv("GPUSTACK_STUDENT_ROOT_NAMESPACES")
 	if !studentNamespace.MatchString(inst.Namespace) ||
-		!slices.Contains(strings.Split(os.Getenv("GPUSTACK_STUDENT_ROOT_NAMESPACES"), ","), inst.Namespace) {
+		(scope != "all-personal" && (mode != sshStudentImage || !slices.Contains(strings.Split(scope, ","), inst.Namespace))) {
 		return field.Forbidden(field.NewPath("metadata.namespace"), "student root is disabled for this namespace")
 	}
 	switch {
 	case spec.Privileged:
 		return field.Forbidden(field.NewPath("spec.privileged"), "student root requires an unprivileged container")
-	case len(spec.Command) != 0 || len(spec.Env) != 0:
-		return field.Forbidden(field.NewPath("spec"), "student root requires the image entrypoint and environment")
 	case spec.SSHPublicKey == nil || spec.SSHPublicKey.Name != inst.Name || inst.Name == "":
 		return field.Forbidden(field.NewPath("spec.sshPublicKey"), "student root requires the instance's own key")
-	case len(spec.Ports) != 1 || spec.Ports[0].Port != 22 || spec.Ports[0].Protocol != core.ProtocolTCP ||
-		spec.Ports[0].Name != "SSH":
-		return field.Forbidden(field.NewPath("spec.ports"), "student root requires only SSH on TCP port 22")
-	case spec.VolumeMount != "/workspace" || spec.Volume.Persistent != nil || spec.Volume.Ephemeral == nil ||
-		spec.Volume.Ephemeral.Capacity.Sign() <= 0 || len(spec.AdditionalVolumes) != 0:
-		return field.Forbidden(field.NewPath("spec.volume"), "student root requires only a bounded ephemeral /workspace")
+	case spec.VolumeMount != "/workspace" || len(spec.AdditionalVolumes) != 0:
+		return field.Forbidden(field.NewPath("spec.volume"), "student root requires only a /workspace mount")
+	}
+	if denied := validateInstanceSSHWorkspace(spec.Volume); denied != nil {
+		return denied
 	}
 	res := spec.Resources
 	// The mutating webhook sizes CPU, RAM and local storage only on a running request.
@@ -68,13 +85,18 @@ func ValidateStudentRoot(inst *workercore.Instance) *field.Error {
 	return nil
 }
 
-// configureStudentPod runs the image's own sshd. Admission and reconciliation both check
-// the template before rendering, including its single SSH port and same-name key.
-func configureStudentPod(pod *core.Pod, hasAccelerator bool) {
+// configureStudentPod confines the login to main. PVC compatibility requires
+// explicit opt-in because it retains the runtime's default user namespace.
+func configureStudentPod(pod *core.Pod, hasAccelerator bool, mode instanceSSHMode) {
 	spec := &pod.Spec
-	spec.HostUsers = ptr.To(false)
+	if mode != sshContainer {
+		spec.HostUsers = ptr.To(false)
+	}
 	spec.HostIPC = false
+	spec.HostPID = false
+	spec.HostNetwork = false
 	spec.ShareProcessNamespace = ptr.To(false)
+	spec.AutomountServiceAccountToken = ptr.To(false)
 	spec.SecurityContext = &core.PodSecurityContext{
 		SeccompProfile: &core.SeccompProfile{Type: core.SeccompProfileTypeRuntimeDefault},
 	}
@@ -92,12 +114,22 @@ func configureStudentPod(pod *core.Pod, hasAccelerator bool) {
 			},
 		},
 	}
-	main.Env = []core.EnvVar{{Name: "GPUSTACK_STUDENT_ROOT", Value: "1"}}
+	if mode == sshStudentImage {
+		main.Env = []core.EnvVar{{Name: "GPUSTACK_STUDENT_ROOT", Value: "1"}}
+	} else {
+		// Only the device plugin can supply a GPU assignment.
+		main.Env = slices.DeleteFunc(main.Env, func(e core.EnvVar) bool { return e.Name == "NVIDIA_VISIBLE_DEVICES" })
+		configureInstanceSSHRuntime(pod, mode)
+	}
 	if !hasAccelerator {
 		// CUDA base images may default to making every device visible.
 		main.Env = append(main.Env, core.EnvVar{Name: "NVIDIA_VISIBLE_DEVICES", Value: "void"})
 	}
-	main.Ports[0].ContainerPort = studentSSHPort
+	for i := range main.Ports {
+		if main.Ports[i].ContainerPort == 22 && main.Ports[i].Protocol == core.ProtocolTCP {
+			main.Ports[i].ContainerPort = studentSSHPort
+		}
+	}
 	main.ReadinessProbe = &core.Probe{
 		ProbeHandler: core.ProbeHandler{
 			TCPSocket: &core.TCPSocketAction{Port: intstr.FromInt32(studentSSHPort)},

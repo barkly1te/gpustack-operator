@@ -74,6 +74,13 @@ func TestStudentRootReconcileDenied(t *testing.T) {
 	}{
 		{name: "disabled"},
 		{name: "wildcards", grant: "*", namespaces: "*"},
+		{name: "missing scope", grant: "exact"},
+		{name: "wildcard scope", grant: "exact", namespaces: "*"},
+		{name: "mixed scope", grant: "exact", namespaces: "gpustack-user-42,all-personal"},
+		{name: "team in personal mode", namespace: "gpustack-team", grant: "exact", namespaces: "all-personal"},
+		{name: "zero principal", namespace: "gpustack-user-0", grant: "exact", namespaces: "all-personal"},
+		{name: "noncanonical principal", namespace: "gpustack-user-012", grant: "exact", namespaces: "all-personal"},
+		{name: "revoked image in personal mode", namespaces: "all-personal"},
 		{name: "namespace mismatch", grant: "exact", namespaces: "gpustack-user-123"},
 		{name: "organization", namespace: "gpustack-team", grant: "exact", namespaces: "gpustack-team"},
 		{name: "tag", image: repo + ":latest", grant: "exact", namespaces: "gpustack-user-12"},
@@ -114,15 +121,20 @@ func TestStudentRootReconcileDenied(t *testing.T) {
 
 func TestStudentRootReconcile(t *testing.T) {
 	for _, tc := range []struct {
-		name          string
-		gpu, ordinary bool
+		name                       string
+		gpu, ordinary, allPersonal bool
 	}{
 		{name: "CPU"},
-		{name: "GPU", gpu: true},
-		{name: "ordinary sibling", ordinary: true},
+		{name: "CPU personal", allPersonal: true},
+		{name: "GPU personal", gpu: true, allPersonal: true},
+		{name: "ordinary sibling", ordinary: true, allPersonal: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			inst, typ, queue := studentRootFixture(t)
+			if tc.allPersonal {
+				t.Setenv("GPUSTACK_STUDENT_ROOT_NAMESPACES", "all-personal")
+				inst.Namespace = "gpustack-user-345"
+			}
 			if tc.gpu {
 				typ.Spec.Acceleratable = true
 				typ.Status.Detail = slicedDetail(nodefeature.ManufacturerNVIDIA, false)

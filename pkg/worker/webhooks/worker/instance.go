@@ -109,6 +109,7 @@ func (r *InstanceWebhook) ValidateCreate(ctx context.Context, obj runtime.Object
 	}
 
 	var errs field.ErrorList
+	// Admission and Pod creation share the original-image and student-image SSH policy.
 	if denied := workerctrl.ValidateStudentRoot(inst); denied != nil {
 		errs = append(errs, denied)
 	}

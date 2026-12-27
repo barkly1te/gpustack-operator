@@ -506,6 +506,7 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		svc = nil
 	}
 
+	inContainerSSH := podServesInstanceSSH(pod)
 	// The Service is reconciled rather than recreated, because it survives a stop: reusing it is
 	// what keeps the NodePort numbers a user connects to across a stop and start.
 	//
@@ -534,7 +535,7 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 		}
 	} else {
-		desired := r.convertServiceFromInstance(inst)
+		desired := r.convertServiceFromInstance(inst, inContainerSSH)
 		switch {
 		case svc == nil:
 			err = r.Client.Create(ctx, desired)
@@ -644,8 +645,8 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 	}
 
-	// A student instance has no SSH endpoint until the in-container listener is ready.
-	if studentRepository.MatchString(inst.Spec.Image) && instStatus.Phase != InstancePhaseReady {
+	// A Pod with an in-container SSH listener cannot serve traffic until it is ready.
+	if inContainerSSH && instStatus.Phase != InstancePhaseReady {
 		instStatus.Ports = nil
 	}
 
@@ -676,8 +677,8 @@ func (r *InstanceReconciler) convertPodFromInstance(
 	instType *worker.InstanceType,
 	models map[int]*modelArtifactWeights,
 ) *core.Pod {
-	needSSHD := inst.Spec.SSHPublicKey != nil && inst.Spec.SSHPublicKey.Name != ""
-	studentRoot := studentRepository.MatchString(inst.Spec.Image)
+	sshMode := instanceSSHModeFor(&inst.Spec)
+	needSSHD := sshMode == sshSidecar && inst.Spec.SSHPublicKey != nil && inst.Spec.SSHPublicKey.Name != ""
 
 	overcommit := settings.InstanceGeneralResourcesOvercommit.ShouldValueBool(ctx)
 
@@ -736,7 +737,7 @@ func (r *InstanceReconciler) convertPodFromInstance(
 	}
 	containers := []core.Container{mainC}
 
-	if needSSHD && !studentRoot {
+	if needSSHD {
 		// SSHD container.
 		sshdC := core.Container{
 			Name:            "sshd",
@@ -818,7 +819,7 @@ func (r *InstanceReconciler) convertPodFromInstance(
 				}
 			}(),
 			Volumes: func() (vols []core.Volume) {
-				if inst.Spec.SSHPublicKey != nil {
+				if sshMode != sshDisabled && inst.Spec.SSHPublicKey != nil {
 					vols = append(vols, core.Volume{
 						Name: "sshd-authorized-keys",
 						VolumeSource: core.VolumeSource{
@@ -854,10 +855,10 @@ func (r *InstanceReconciler) convertPodFromInstance(
 		},
 	}
 
-	if studentRoot {
+	if sshMode == sshStudentImage || sshMode == sshMapped || sshMode == sshContainer {
 		hasAccelerator := instType.Spec.Acceleratable && inst.Spec.Resources.Accelerator != nil &&
 			inst.Spec.Resources.Accelerator.Sign() > 0
-		configureStudentPod(pod, hasAccelerator)
+		configureStudentPod(pod, hasAccelerator, sshMode)
 	}
 
 	// Ensure runtime class.
@@ -1096,6 +1097,7 @@ func (r *InstanceReconciler) getNodeHostname(ctx context.Context, nodeName strin
 // one term to align instead of one per Pod label.
 func (r *InstanceReconciler) convertServiceFromInstance(
 	inst *workercore.Instance,
+	inContainerSSH bool,
 ) *core.Service {
 	svc := &core.Service{
 		ObjectMeta: kubemeta.SanitizeObjectMeta(inst.ObjectMeta),
@@ -1110,7 +1112,7 @@ func (r *InstanceReconciler) convertServiceFromInstance(
 	for i := range inst.Spec.Ports {
 		p := inst.Spec.Ports[i]
 		target := p.Port
-		if studentRepository.MatchString(inst.Spec.Image) && p.Port == 22 && p.Protocol == core.ProtocolTCP {
+		if inContainerSSH && isInstanceSSHPort(p) {
 			target = studentSSHPort
 		}
 		svc.Spec.Ports = append(svc.Spec.Ports, core.ServicePort{
