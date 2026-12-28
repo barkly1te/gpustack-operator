@@ -139,12 +139,17 @@ func metricsTestPod() *core.Pod {
 			Namespace: _metricsTestNS,
 			Name:      _metricsTestName,
 			UID:       _metricsTestPodUID,
-			Labels:    map[string]string{deviceplugin.InstancePartOfLabelKey: _metricsTestUID},
+			OwnerReferences: []meta.OwnerReference{{
+				APIVersion: workercore.GroupVersion.String(), Kind: "Instance", Name: _metricsTestName,
+				UID: _metricsTestUID, Controller: ptr.To(true),
+			}},
+			Labels: map[string]string{deviceplugin.InstancePartOfLabelKey: _metricsTestUID},
 			Annotations: map[string]string{
 				deviceplugin.AllocatedAcceleratorAnnoKey: string(anno),
 			},
 		},
 		Spec: core.PodSpec{
+			NodeName: _metricsTestNode,
 			Containers: []core.Container{
 				{
 					Name: "main",
@@ -536,6 +541,16 @@ func TestInstanceMetricsHandler_OnGet(t *testing.T) {
 		// The previous incarnation's figures are never served, and its pod is not this
 		// Instance's to measure — so this Instance has no pod, and answers as one.
 		assertUnstartedSample(t, obj.(*worker.InstanceMetrics).Sample)
+	})
+
+	t.Run("old run on the same instance", func(t *testing.T) {
+		inst, pod := metricsTestInstance(), metricsTestPod()
+		inst.Spec.Env = []workercore.InstanceEnvVar{{Name: "GPUSTACK_RUN_ID", Value: "second"}}
+		pod.Spec.Containers[0].Env = []core.EnvVar{{Name: "GPUSTACK_RUN_ID", Value: "first"}}
+		h := newMetricsTestHandlerWith(t, inst, pod, nil)
+		got, err := h.backingPod(t.Context(), metricsTestKey(), inst)
+		require.NoError(t, err)
+		assert.Nil(t, got)
 	})
 
 	t.Run("totals zero when the instance declares no resources", func(t *testing.T) {
@@ -952,4 +967,159 @@ func TestFetchMonitorSnapshot(t *testing.T) {
 		_, err := fetchMonitorSnapshot(context.Background(), srv.URL+devicemanager.MonitorSnapshotPath)
 		require.Error(t, err)
 	})
+}
+
+func activityPod(t *testing.T, now time.Time) *core.Pod {
+	t.Helper()
+	pod := slicedAllocationPod(t,
+		workercore.AcceleratorAllocation{ID: "gpu-uuid-1", Mode: workercore.DeviceAllocationModeExclusive},
+		workercore.AcceleratorAllocation{ID: "gpu-uuid-2", Mode: workercore.DeviceAllocationModeExclusive})
+	delete(pod.Spec.Containers[0].Resources.Limits, _metricsTestCoresResName)
+	pod.CreationTimestamp = meta.NewTime(now.Add(-2 * time.Minute))
+	pod.Status.ContainerStatuses[0].State.Running.StartedAt = meta.NewTime(now.Add(-time.Minute))
+	pod.Status.Conditions = []core.PodCondition{{
+		Type: core.PodReady, Status: core.ConditionTrue,
+		LastTransitionTime: meta.NewTime(now.Add(-30 * time.Second)),
+	}}
+	return pod
+}
+
+func TestInstanceActivity(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		left, right uint32
+		change      func(*core.Pod, *detector.MonitorSnapshot)
+		active      *bool
+		state       string
+	}{
+		{"busy first", 30, 0, nil, ptr.To(true), "measured"},
+		{"busy second", 0, 50, nil, ptr.To(true), "measured"},
+		{"both measured idle", 0, 0, nil, ptr.To(false), "measured"},
+		{"missing companion", 0, 0, func(_ *core.Pod, s *detector.MonitorSnapshot) {
+			s.Groups[0].Accelerators = s.Groups[0].Accelerators[:1]
+		}, nil, "missing"},
+		{"busy despite missing companion", 22, 0, func(_ *core.Pod, s *detector.MonitorSnapshot) {
+			s.Groups[0].Accelerators = s.Groups[0].Accelerators[:1]
+		}, ptr.To(true), "missing"},
+		{"fresh envelope but stale device", 0, 7, func(_ *core.Pod, s *detector.MonitorSnapshot) {
+			s.Groups[0].Timestamp = s.Timestamp.Add(-time.Minute)
+		}, nil, "stale"},
+		{"snapshot predates pod", 0, 7, func(p *core.Pod, s *detector.MonitorSnapshot) {
+			p.CreationTimestamp = meta.NewTime(s.Timestamp.Add(-10 * time.Second))
+			p.Status.ContainerStatuses[0].State.Running.StartedAt = p.CreationTimestamp
+			p.Status.Conditions[0].LastTransitionTime = p.CreationTimestamp
+			s.Groups[0].Timestamp = s.Timestamp.Add(-15 * time.Second)
+		}, nil, "stale"},
+		{"previous pod", 0, 7, func(_ *core.Pod, s *detector.MonitorSnapshot) {
+			s.Slices.Usages[1].PodUID = "old"
+			s.Groups[0].Accelerators[1].CoresUtilization = 0
+		}, nil, "unknown"},
+		{"cache sidecar", 0, 7, func(_ *core.Pod, s *detector.MonitorSnapshot) {
+			s.Slices.Usages[1].Container = "cache"
+		}, nil, "unknown"},
+		{"main probe", 0, 7, func(p *core.Pod, _ *detector.MonitorSnapshot) {
+			p.Spec.Containers[0].LivenessProbe = &core.Probe{}
+		}, nil, "unknown"},
+		{"no process coverage", 0, 0, func(_ *core.Pod, s *detector.MonitorSnapshot) {
+			s.Slices = nil
+		}, nil, "unknown"},
+		{"before readiness", 0, 7, func(_ *core.Pod, s *detector.MonitorSnapshot) {
+			s.Slices.Devices[1].SampledAt = s.Timestamp.Add(-35 * time.Second)
+		}, nil, "stale"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().UTC().Truncate(time.Second)
+			pod := activityPod(t, now)
+			inst := metricsTestInstance()
+			inst.Spec.Resources.Accelerator = ptr.To(resource.MustParse("2"))
+			inst.Spec.Env = []workercore.InstanceEnvVar{{Name: "GPUSTACK_RUN_ID", Value: "current"}}
+			pod.Spec.Containers[0].Env = []core.EnvVar{{Name: "GPUSTACK_RUN_ID", Value: "current"}}
+			s := metricsTestSnapshot()
+			s.Slices = metricsTestSliceSection()
+			s.Slices.Devices = nil
+			for i, v := range []uint32{tc.left, tc.right} {
+				id := fmt.Sprintf("gpu-uuid-%d", i+1)
+				s.Groups[0].Accelerators[i] = device.AcceleratorMetrics{ID: id, CoresUtilization: v}
+				u := metricsTestSliceUsage(nil, ptr.To(v))
+				u.DeviceID = id
+				s.Slices.Usages = append(s.Slices.Usages, u)
+				s.Slices.Devices = append(s.Slices.Devices, detector.SliceDeviceDiagnostics{
+					Manufacturer: "nvidia", DeviceID: id, SampledAt: now,
+					RowsReturned: 1, RowsAttributed: 1,
+				})
+			}
+			if tc.change != nil {
+				tc.change(pod, s)
+			}
+			summary := metricsTestSummary()
+			summary.Pods[0].Containers[0].CPU = &kubeletstats.CPUStats{Time: meta.NewTime(now), UsageCoreNanoSeconds: ptr.To[uint64](5)}
+			serveSummary(t, summary, nil)
+			dm := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				assert.NoError(t, json.NewEncoder(w).Encode(s))
+			}))
+			t.Cleanup(dm.Close)
+			h := newMetricsTestHandlerWith(t, inst, pod, []core.Pod{*dmPodAt(t, dm)})
+			obj, err := h.OnGet(t.Context(), metricsTestKey(), ctrlcli.GetOptions{})
+			require.NoError(t, err)
+			if tc.state == "stale" && s.Groups[0].Timestamp.Before(pod.CreationTimestamp.Time) {
+				assert.Empty(t, obj.(*worker.InstanceMetrics).Sample.Accelerators)
+			}
+			var a instanceActivity
+			require.NoError(t, json.Unmarshal([]byte(obj.(*worker.InstanceMetrics).Annotations[activityAnnotation]), &a))
+			assert.Equal(t, pod.UID, a.PodUID)
+			assert.Equal(t, pod.Spec.NodeName, a.NodeName)
+			assert.Equal(t, int64(2), a.ExpectedCards)
+			require.Len(t, a.Cards, 2)
+			assert.Equal(t, "gpu-uuid-2", a.Cards[1].ID)
+			assert.Equal(t, tc.state, a.Cards[1].State)
+			assert.Equal(t, tc.active, a.MainGPUActive)
+			if tc.state == "measured" {
+				assert.Equal(t, now, a.Cards[1].ProcessAt)
+				assert.Equal(t, &tc.right, a.Cards[1].MainCoresPercent)
+				assert.Equal(t, "baseline", a.CPU.State)
+			} else {
+				assert.Nil(t, a.Cards[1].MainCoresPercent)
+			}
+		})
+	}
+}
+
+func TestActivityCounters(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	pod := activityPod(t, now)
+	var history activityHistory
+	for _, tc := range []struct {
+		name              string
+		uid               types.UID
+		seconds           int
+		cpu, io           uint64
+		cpuState, ioState string
+		cpuDelta, ioDelta *uint64
+	}{
+		{"first", "a", -15, 4, 20, "baseline", "baseline", nil, nil},
+		{"delta and zero", "a", -12, 9, 20, "measured", "measured", ptr.To[uint64](5), ptr.To[uint64](0)},
+		{"cached", "a", -12, 9, 20, "measured", "measured", ptr.To[uint64](5), ptr.To[uint64](0)},
+		{"late", "a", -14, 3, 19, "stale", "stale", nil, nil},
+		{"cpu reset", "a", -9, 2, 21, "reset", "measured", nil, ptr.To[uint64](1)},
+		{"io reset", "a", -6, 6, 1, "measured", "reset", ptr.To[uint64](4), nil},
+		{"new pod same name", "b", -3, 100, 100, "baseline", "baseline", nil, nil},
+		{"old stats", "b", -60, 150, 200, "stale", "stale", nil, nil},
+	} {
+		pod.UID = tc.uid
+		stats := &metricsTestSummary().Pods[0]
+		stats.PodRef.UID = string(tc.uid)
+		at := meta.NewTime(now.Add(time.Duration(tc.seconds) * time.Second))
+		stats.Containers = []kubeletstats.ContainerStats{
+			{Name: "cache", CPU: &kubeletstats.CPUStats{Time: at, UsageCoreNanoSeconds: ptr.To[uint64](999)}},
+			{
+				Name: "main", CPU: &kubeletstats.CPUStats{Time: at, UsageCoreNanoSeconds: &tc.cpu},
+				IO: &kubeletstats.IOStats{Time: at, PSI: &kubeletstats.PSIStats{Some: kubeletstats.PSIData{Total: tc.io}}},
+			},
+		}
+		a := history.observe(pod, nil, nil, nil, stats)
+		assert.Equal(t, tc.cpuState, a.CPU.State, tc.name)
+		assert.Equal(t, tc.cpuDelta, a.CPU.Delta, tc.name)
+		assert.Equal(t, tc.ioState, a.IO.State, tc.name)
+		assert.Equal(t, tc.ioDelta, a.IO.Delta, tc.name)
+	}
 }

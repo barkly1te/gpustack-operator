@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	core "k8s.io/api/core/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -183,8 +184,10 @@ type SlicePartition struct {
 // pass saw. Without the counts an aggregate-only section makes an undercount indistinguishable from
 // a genuinely idle device, which is the one confusion this feature cannot afford.
 type SliceDeviceDiagnostics struct {
-	Manufacturer string `json:"manufacturer"`
-	DeviceID     string `json:"deviceID"`
+	// SampledAt is the process query time, absent on older device managers.
+	SampledAt    time.Time `json:"sampledAt,omitzero"`
+	Manufacturer string    `json:"manufacturer"`
+	DeviceID     string    `json:"deviceID"`
 
 	// MemoryReason and CoresReason name why that figure is absent on EVERY record of this device,
 	// and are empty when the figure was produced. They are separate because a driver commonly
@@ -215,6 +218,10 @@ type SliceDeviceDiagnostics struct {
 // SliceFigures is what a consumer publishes for one (Pod, container, device): each figure either
 // measured — possibly zero — or absent.
 type SliceFigures struct {
+	// OtherRowsOnly means the process query returned rows, but none for this owner.
+	OtherRowsOnly bool
+	// SampledAt identifies the process reading, not a partition or the snapshot envelope.
+	SampledAt     time.Time
 	MemoryUsedMiB *uint64
 
 	// CoresUtilizationPercent is a share of the WHOLE card in every mode but Partitioned, where it is
@@ -291,6 +298,7 @@ func (s *MonitorSliceSection) Figures(
 		return figures, false
 	}
 	diag := s.Devices[i]
+	figures.SampledAt = diag.SampledAt
 
 	j := slices.IndexFunc(s.Usages, func(u SliceUsage) bool {
 		return u.Manufacturer == manufacturer && u.PodUID == podUID &&
@@ -302,6 +310,7 @@ func (s *MonitorSliceSection) Figures(
 		return figures, true
 	}
 
+	figures.OtherRowsOnly = diag.RowsReturned != 0
 	if diag.MemoryReason == device.AcceleratorProcessReasonNone {
 		figures.MemoryUsedMiB = ptr.To[uint64](0)
 	}
@@ -355,11 +364,8 @@ func (d *Detector) collectSlices(
 		return nil
 	}
 
-	// Only a device some container holds under a carved mode is worth querying: a whole-device
-	// allocation has no slice to report, and an idle sliceable card should cost nothing.
-	targets := carvedAcceleratorsOf(pods)
+	targets := processTargetsOf(pods)
 	if len(targets) == 0 {
-		logger.V(4).Info("no carved accelerator allocation on this node, no slice figures to take")
 		return nil
 	}
 
@@ -628,19 +634,9 @@ func withPartitions(
 	return section
 }
 
-// carvedAcceleratorsOf returns the accelerators this node's Pods hold under a carved allocation
-// mode, keyed by manufacturer.
-//
-// Both carved modes count. A partition whose manufacturer answers for its own handle is measured by
-// the partition pass and its record supersedes this one's, but a manufacturer that partitions in
-// hardware without serving a per-partition query has the per-process path and nothing else — so
-// gating on the soft mode alone would leave those cards unqueried. Every other mode is a whole-device
-// allocation, and Shared, which is neither carved nor whole, carries no quota a slice figure could be
-// read against.
-//
-// The allocation is read from the Pod's own annotation, the durable per-container record the device
-// plugin writes, so this costs no read beyond the Pod list the attribution index already needs.
-func carvedAcceleratorsOf(pods []core.Pod) map[string]sets.Set[string] {
+// processTargetsOf includes carved devices and running Instances' exclusive main grants.
+// A whole card's utilization alone cannot distinguish workload and platform processes.
+func processTargetsOf(pods []core.Pod) map[string]sets.Set[string] {
 	targets := make(map[string]sets.Set[string])
 	for i := range pods {
 		allocations, err := deviceplugin.AllocatedAcceleratorsOf(&pods[i])
@@ -653,10 +649,13 @@ func carvedAcceleratorsOf(pods []core.Pod) map[string]sets.Set[string] {
 			continue
 		}
 
-		for _, allocation := range allocations {
+		running := pods[i].Status.Phase == core.PodRunning && pods[i].UID != "" &&
+			pods[i].DeletionTimestamp == nil && isInstancePod(&pods[i])
+		for name, allocation := range allocations {
 			for _, grp := range allocation.Devices.Groups {
 				for _, accelerator := range grp.Accelerators {
-					if !carvedAllocationMode(accelerator.Mode) {
+					whole := running && name == "main" && accelerator.Mode == workercore.DeviceAllocationModeExclusive
+					if accelerator.ID == "" || (!whole && !carvedAllocationMode(accelerator.Mode)) {
 						continue
 					}
 					if targets[grp.Manufacturer] == nil {
@@ -741,6 +740,7 @@ func buildSliceSection(
 				usages = nil
 			}
 			section.Usages = append(section.Usages, usages...)
+			diag.SampledAt = procGrp.Timestamp
 			section.Devices = append(section.Devices, diag)
 		}
 	}

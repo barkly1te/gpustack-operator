@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -85,7 +86,8 @@ type InstanceMetricsHandler struct {
 	// MaxAge is the age of a node's kubelet readout this handler still serves. The readout is
 	// node-wide, so without it a client walking the Instances of one node re-reads the same
 	// payload once per Instance. The zero value reads afresh every request.
-	MaxAge time.Duration
+	MaxAge   time.Duration
+	activity activityHistory
 }
 
 func newInstanceMetricsHandler(parent rest.Scoper, opts extensionapi.SetupOptions) *InstanceMetricsHandler {
@@ -144,7 +146,7 @@ func (h *InstanceMetricsHandler) OnGet(ctx context.Context, key types.Namespaced
 	// source that failed and why, so it becomes the client-facing message unchanged. This is the
 	// one condition still served as unavailable: something did start, so its usage is a
 	// measurement, and no source could take it.
-	sample, err := kubemetrics.FetchPodSample(ctx, inst.Status.NodeName, pod, h.MaxAge)
+	sample, stats, err := kubemetrics.FetchPodSampleWithStats(ctx, inst.Status.NodeName, pod, h.MaxAge)
 	if err != nil {
 		return nil, kerrors.NewServiceUnavailable(err.Error())
 	}
@@ -154,15 +156,29 @@ func (h *InstanceMetricsHandler) OnGet(ctx context.Context, key types.Namespaced
 	// drops the accelerator section.
 	allocations, aerr := deviceplugin.AllocatedAcceleratorsOf(pod)
 	if aerr != nil {
+		allocations = nil
 		metricsLogger.Error(aerr, "reading the allocated accelerators", "instance", key)
 	}
-	if allocGroups := allocations.Aggregate().Groups; len(allocGroups) != 0 {
-		sample.Accelerators = h.currentAcceleratorMetrics(
-			ctx, inst.Status.NodeName, allocGroups, kubemetrics.NewAcceleratorGrants(pod, allocations),
-		)
+	groups := allocations.Aggregate().Groups
+	var snapshots activitySnapshots
+	if len(groups) != 0 {
+		manufacturers := allocatedManufacturers(groups)
+		snapshots = h.currentAcceleratorSnapshots(ctx, inst.Status.NodeName, manufacturers)
+		grants := kubemetrics.NewAcceleratorGrants(pod, allocations)
+		for _, manufacturer := range manufacturers {
+			current := snapshots.current(manufacturer, pod.CreationTimestamp.Time)
+			sample.Accelerators = append(sample.Accelerators, filterAllocatedAcceleratorMetrics(current, groups, grants)...)
+		}
 	}
 
-	return newInstanceMetrics(inst, sample), nil
+	out := newInstanceMetrics(inst, sample)
+	activity := h.activity.observe(pod, inst.Spec.Resources, allocations, snapshots, stats)
+	data, err := json.Marshal(activity)
+	if err != nil {
+		return nil, kerrors.NewInternalError(err)
+	}
+	out.Annotations = map[string]string{activityAnnotation: string(data)}
+	return out, nil
 }
 
 // backingPod returns the Pod backing this very Instance, or nil when the Instance has none: not
@@ -188,8 +204,17 @@ func (h *InstanceMetricsHandler) backingPod(
 		}
 		return nil, err
 	}
-	if pod.Labels[deviceplugin.InstancePartOfLabelKey] != string(inst.UID) {
+	if inst.UID == "" || pod.UID == "" || pod.DeletionTimestamp != nil || pod.Spec.NodeName != inst.Status.NodeName ||
+		!meta.IsControlledBy(pod, inst) || pod.Labels[deviceplugin.InstancePartOfLabelKey] != string(inst.UID) {
 		return nil, nil
+	}
+	// A restart can change the launch before the previous Pod disappears.
+	for _, env := range inst.Spec.Env {
+		if env.Name == "GPUSTACK_RUN_ID" && !slices.ContainsFunc(pod.Spec.Containers, func(c core.Container) bool {
+			return c.Name == "main" && env.Value != "" && slices.Contains(c.Env, core.EnvVar{Name: env.Name, Value: env.Value})
+		}) {
+			return nil, nil
+		}
 	}
 	return pod, nil
 }
@@ -210,14 +235,10 @@ func newInstanceMetrics(
 	}
 }
 
-// currentAcceleratorMetrics reads the device manager's latest snapshot and filters it to the
-// allocated device IDs. Any failure degrades to no accelerator section.
-func (h *InstanceMetricsHandler) currentAcceleratorMetrics(
-	ctx context.Context,
-	nodeName string,
-	allocGroups []workercore.DevicesAllocationGroup,
-	grants *kubemetrics.AcceleratorGrants,
-) []worker.InstanceAcceleratorMetrics {
+// Read each manufacturer once for both the raw figures and workload activity.
+func (h *InstanceMetricsHandler) currentAcceleratorSnapshots(
+	ctx context.Context, nodeName string, manufacturers []string,
+) activitySnapshots {
 	pods, err := h.listNodeDeviceManagerPods(ctx, nodeName)
 	if err != nil {
 		metricsLogger.Error(err, "listing device manager pods", "node", nodeName)
@@ -227,8 +248,8 @@ func (h *InstanceMetricsHandler) currentAcceleratorMetrics(
 	// The chart rolls one device manager DaemonSet per manufacturer and passes
 	// --manufacturer to it, so each snapshot only carries its own manufacturer's cards:
 	// read one snapshot per allocated manufacturer instead of picking a single pod.
-	var accelerators []worker.InstanceAcceleratorMetrics
-	for _, manufacturer := range allocatedManufacturers(allocGroups) {
+	snapshots := make(activitySnapshots)
+	for _, manufacturer := range manufacturers {
 		pod := selectDeviceManagerPod(pods, manufacturer)
 		if pod == nil {
 			metricsLogger.V(2).Info("no ready device manager pod",
@@ -244,10 +265,9 @@ func (h *InstanceMetricsHandler) currentAcceleratorMetrics(
 				"node", nodeName, "manufacturer", manufacturer, "pod", ctrlcli.ObjectKeyFromObject(pod))
 			continue
 		}
-		accelerators = append(accelerators,
-			filterAllocatedAcceleratorMetrics(snapshot, allocGroups, grants)...)
+		snapshots[manufacturer] = snapshot
 	}
-	return accelerators
+	return snapshots
 }
 
 // allocatedManufacturers returns the distinct manufacturers of an allocation,

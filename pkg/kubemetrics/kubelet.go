@@ -44,10 +44,19 @@ func FetchPodSample(
 	pod *core.Pod,
 	maxAge time.Duration,
 ) (*worker.InstanceMetricsSample, error) {
+	sample, _, err := FetchPodSampleWithStats(ctx, nodeName, pod, maxAge)
+	return sample, err
+}
+
+// FetchPodSampleWithStats also returns the UID-matched, read-only kubelet counters
+// behind the sample. The name-based metrics API fallback has no such counters.
+func FetchPodSampleWithStats(
+	ctx context.Context, nodeName string, pod *core.Pod, maxAge time.Duration,
+) (*worker.InstanceMetricsSample, *kubeletstats.PodStats, error) {
 	pods, err := fetchPodStatsFromKubelet(ctx, nodeName, maxAge)
 	if err == nil {
 		if ps := podStatsOf(pods, pod); ps != nil {
-			return newSampleFromPodStats(pod, ps), nil
+			return newSampleFromPodStats(pod, ps), ps, nil
 		}
 		// A cached readout can simply predate the pod. Re-read once before concluding the
 		// kubelet does not know it: degrading on a stale readout costs the storage figures, and
@@ -55,7 +64,7 @@ func FetchPodSample(
 		if maxAge > 0 {
 			if fresh, ferr := refetchPodStatsFromKubelet(ctx, nodeName, maxAge); ferr == nil {
 				if ps := podStatsOf(fresh, pod); ps != nil {
-					return newSampleFromPodStats(pod, ps), nil
+					return newSampleFromPodStats(pod, ps), ps, nil
 				}
 			}
 		}
@@ -73,18 +82,18 @@ func FetchPodSample(
 	// knows a previous pod of this name" are three different operator actions.
 	switch {
 	case ferr != nil:
-		return nil, fmt.Errorf(
+		return nil, nil, fmt.Errorf(
 			"failed to read the usage of instance pod %s/%s from the kubelet (%w) and from the metrics API (%w)",
 			pod.Namespace, pod.Name, err, ferr,
 		)
 	case previousIncarnation:
-		return nil, fmt.Errorf(
+		return nil, nil, fmt.Errorf(
 			"failed to read the usage of instance pod %s/%s from the kubelet (%w); "+
 				"the metrics API only knows a previous incarnation of this pod name",
 			pod.Namespace, pod.Name, err,
 		)
 	case cpu == nil:
-		return nil, fmt.Errorf(
+		return nil, nil, fmt.Errorf(
 			"failed to read the usage of instance pod %s/%s from the kubelet (%w); "+
 				"the metrics.k8s.io API is not served in this cluster",
 			pod.Namespace, pod.Name, err,
@@ -98,7 +107,7 @@ func FetchPodSample(
 	if ts != nil {
 		sample.Timestamp = *ts
 	}
-	return sample, nil
+	return sample, nil, nil
 }
 
 // FetchPodSamples returns one utilization sample per given pod, keyed by pod UID.

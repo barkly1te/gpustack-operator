@@ -157,8 +157,9 @@ func TestFetchPodSample(t *testing.T) {
 		serveKubeletAndMetricsAPI(t, nil, true,
 			podMetricsPayload(time.Now(), "250m", "512Mi"), http.StatusOK)
 
-		sample, err := FetchPodSample(context.Background(), testNode, testPod(), 0)
+		sample, stats, err := FetchPodSampleWithStats(context.Background(), testNode, testPod(), 0)
 		require.NoError(t, err)
+		assert.Nil(t, stats)
 		assert.Equal(t, uint64(250), *sample.CPUUsedMilliCores)
 		assert.Equal(t, uint64(512), *sample.MemoryUsedMiB)
 		assert.Nil(t, sample.StorageUsedMiB, "the degraded source carries no storage figures")

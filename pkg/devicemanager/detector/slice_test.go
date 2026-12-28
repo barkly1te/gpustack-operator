@@ -647,7 +647,7 @@ func TestCollectSlices(t *testing.T) {
 		assert.Nil(t, provider.queried, "a failed Pod list must not reach the vendor library")
 	})
 
-	t.Run("a node whose Pods carve nothing yields no section, and queries nothing", func(t *testing.T) {
+	t.Run("inactive whole and shared grants do not trigger queries", func(t *testing.T) {
 		for _, mode := range []workercore.DeviceAllocationMode{
 			workercore.DeviceAllocationModeExclusive,
 			workercore.DeviceAllocationModeShared,
@@ -662,30 +662,33 @@ func TestCollectSlices(t *testing.T) {
 
 				assert.Nil(t, d.collectSlices(t.Context(), metrics))
 				assert.Nil(t, provider.queried,
-					"a whole-device allocation has no slice to report and costs no vendor call")
+					"inactive whole grants cost no vendor call")
 			})
 		}
 	})
 
-	t.Run("only the carved devices are queried", func(t *testing.T) {
+	t.Run("only workload devices are queried", func(t *testing.T) {
 		for _, mode := range []workercore.DeviceAllocationMode{
+			workercore.DeviceAllocationModeExclusive,
 			workercore.DeviceAllocationModeSliced,
 			workercore.DeviceAllocationModePartitioned,
 		} {
 			t.Run(mode.String(), func(t *testing.T) {
 				d, provider := detectorWith(func(_ context.Context) ([]core.Pod, error) {
-					return []core.Pod{*instancePodFixture(
-						testPodAUID, testCtrAID, mode, testDeviceID,
-					)}, nil
+					pod := instancePodFixture(testPodAUID, testCtrAID, mode, testDeviceID)
+					pod.Status.Phase = core.PodRunning
+					return []core.Pod{*pod}, nil
 				}, fakeProcTree(100, testPodAUID, testCtrAID))
 
+				provider.group.Timestamp = time.Unix(100, 0)
 				section := d.collectSlices(t.Context(), metrics)
 				require.NotNil(t, section)
 				assert.Equal(t, sets.New(testDeviceID), provider.queried)
 
 				// The card nobody carved is not in the section at all, so the host process on it
 				// poisons nothing.
-				assert.Len(t, section.Devices, 1)
+				require.Len(t, section.Devices, 1)
+				assert.Equal(t, provider.group.Timestamp, section.Devices[0].SampledAt)
 				_, ok := section.Figures(testManufacturer, testPodAUID, testCtrName, "GPU-1")
 				assert.False(t, ok)
 			})
@@ -737,14 +740,18 @@ func TestCollectSlices(t *testing.T) {
 	})
 }
 
-// TestCarvedAcceleratorsOf pins the query gate: a device is a target exactly when some container
-// holds it under a carved mode, whichever of the two carved modes that is.
-func TestCarvedAcceleratorsOf(t *testing.T) {
+func TestProcessTargetsOf(t *testing.T) {
+	whole := instancePodFixture(testPodAUID, testCtrAID, workercore.DeviceAllocationModeExclusive, testDeviceID, "GPU-1")
+	whole.Status.Phase = core.PodRunning
+	foreign := whole.DeepCopy()
+	foreign.OwnerReferences = nil
 	cases := []struct {
 		name string
 		pods []core.Pod
 		want map[string]sets.Set[string]
 	}{
+		{"running whole cards", []core.Pod{*whole}, map[string]sets.Set[string]{testManufacturer: sets.New(testDeviceID, "GPU-1")}},
+		{"unrelated pod", []core.Pod{*foreign}, map[string]sets.Set[string]{}},
 		{
 			name: "a logical slice is a target",
 			pods: []core.Pod{*instancePodFixture(
@@ -760,7 +767,7 @@ func TestCarvedAcceleratorsOf(t *testing.T) {
 			want: map[string]sets.Set[string]{testManufacturer: sets.New(testDeviceID)},
 		},
 		{
-			name: "a whole-device allocation is not",
+			name: "an inactive whole-device allocation is not",
 			pods: []core.Pod{*instancePodFixture(
 				testPodAUID, testCtrAID, workercore.DeviceAllocationModeExclusive, testDeviceID,
 			)},
@@ -809,7 +816,7 @@ func TestCarvedAcceleratorsOf(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			assert.Equal(t, c.want, carvedAcceleratorsOf(c.pods))
+			assert.Equal(t, c.want, processTargetsOf(c.pods))
 		})
 	}
 }
@@ -862,7 +869,7 @@ func (f *fakeProcessDetector) MonitorAcceleratorProcesses(
 	}
 
 	// Answer only for the devices asked about, as a real adapter does.
-	grp := device.AcceleratorProcessesGroup{Manufacturer: f.group.Manufacturer}
+	grp := device.AcceleratorProcessesGroup{Manufacturer: f.group.Manufacturer, Timestamp: f.group.Timestamp}
 	for _, procs := range f.group.Accelerators {
 		if deviceIDs.Has(procs.ID) {
 			grp.Accelerators = append(grp.Accelerators, procs)
