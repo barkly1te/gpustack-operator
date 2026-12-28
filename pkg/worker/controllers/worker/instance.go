@@ -2,10 +2,12 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	core "k8s.io/api/core/v1"
@@ -15,6 +17,7 @@ import (
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	utilversion "k8s.io/apimachinery/pkg/util/version"
+	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlbuilder "sigs.k8s.io/controller-runtime/pkg/builder"
@@ -50,8 +53,11 @@ import (
 //     belongs to the Instance rather than to the Pod, so it survives a stop and keeps its allocated node ports.
 //   - Update the Instance status based on the backing Pod status for better visibility and stability.
 type InstanceReconciler struct {
-	Client    ctrlcli.Client
-	APIReader ctrlcli.Reader
+	Client                ctrlcli.Client
+	APIReader             ctrlcli.Reader
+	diskExec              modelDeploymentDrainExec
+	pendingDiskSnapshots  sync.Map // ctrlcli.ObjectKey -> pendingDiskSnapshot
+	pendingDiskRejections sync.Map // ctrlcli.ObjectKey -> diskRejection
 }
 
 var _ ctrlreconcile.Reconciler = (*InstanceReconciler)(nil)
@@ -102,7 +108,16 @@ const (
 	_InstanceAdmissionFailureRetryWindow = 5 * time.Minute
 )
 
-func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, resultErr error) {
+	// A failed reconcile must not carry a candidate over to a later write.
+	defer func() {
+		if resultErr != nil {
+			r.pendingDiskSnapshots.Delete(req.NamespacedName)
+			if _, pending := r.pendingDiskRejections.Load(req.NamespacedName); pending && diskAPIDelay(resultErr) > 0 {
+				result, resultErr = ctrl.Result{RequeueAfter: diskAPIDelay(resultErr)}, nil
+			}
+		}
+	}()
 	logger := ctrllog.FromContext(ctx)
 
 	// Fetch.
@@ -113,20 +128,34 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			logger.Error(err, "fetch instance")
 			return ctrl.Result{}, err
 		}
+		r.pendingDiskSnapshots.Delete(req.NamespacedName)
+		r.pendingDiskRejections.Delete(req.NamespacedName)
 		return ctrl.Result{}, nil
+	}
+	if rejected, ok := r.pendingDiskRejections.Load(req.NamespacedName); ok {
+		if err = r.recordDiskRejection(ctx, inst, rejected.(diskRejection)); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	if !inst.Spec.Stop || inst.DeletionTimestamp != nil {
+		r.pendingDiskSnapshots.Delete(req.NamespacedName)
 	}
 
 	// Clean up if the Instance is marked as deleted.
 	if inst.DeletionTimestamp != nil {
-		if systemmeta.Unlock(inst) {
+		if !systemmeta.IsLocked(inst) {
 			logger.V(3).Info("skip deleted instance")
 			return ctrl.Result{}, nil
 		}
 
 		// Ensure the backing Pod and Service are deleted before unlocking and let other controllers or users to clean up the Instance.
 		pod := new(core.Pod)
-		err = r.Client.Get(ctx, ctrlcli.ObjectKeyFromObject(inst), pod,
-			ctrlclix.WithoutQuorum)
+		if inst.Annotations[diskPin] != "" || inst.Annotations[diskCreating] != "" {
+			// Check the live writer before releasing its private disk.
+			err = r.APIReader.Get(ctx, ctrlcli.ObjectKeyFromObject(inst), pod)
+		} else {
+			err = r.Client.Get(ctx, ctrlcli.ObjectKeyFromObject(inst), pod, ctrlclix.WithoutQuorum)
+		}
 		if err != nil {
 			if !kerrors.IsNotFound(err) {
 				logger.Error(err, "fetch pod")
@@ -165,6 +194,14 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 
 		if pod == nil && svc == nil {
+			pending, diskErr := r.deleteSystemDisk(ctx, inst)
+			if diskErr != nil {
+				return ctrl.Result{}, diskErr
+			}
+			if pending {
+				return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+			}
+			systemmeta.Unlock(inst)
 			err = r.Client.Update(ctx, inst)
 			if err != nil {
 				logger.Error(err, "unlock instance")
@@ -185,9 +222,13 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			}
 		}
 
+		if pod != nil && inst.Annotations[diskPin] != "" {
+			if err = r.releasePendingGuard(ctx, pod); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		if pod != nil && pod.DeletionTimestamp == nil {
-			err = r.Client.Delete(ctx, pod,
-				ctrlclix.Terminated)
+			err = r.deleteBackingPod(ctx, inst, pod)
 			if err != nil {
 				if !kerrors.IsNotFound(err) {
 					logger.Error(err, "delete pod")
@@ -261,6 +302,9 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// releasing it here would make every stop/start cycle hand out different ones. It is deleted
 	// with the Instance, or on the next start if spec.ports was cleared while stopped.
 	if inst.Spec.Stop {
+		if inst.Annotations[diskPin] != "" || hasSystemDiskOrigin(inst) {
+			return r.reconcileDiskStop(ctx, inst)
+		}
 		// Pod already deleted, mark the Instance as stopped.
 		if pod == nil {
 			if inst.Status.Phase == InstancePhaseStopped {
@@ -291,8 +335,7 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 		// Pod still exists, delete it.
 		if pod.DeletionTimestamp == nil {
-			err = r.Client.Delete(ctx, pod,
-				ctrlclix.Terminated)
+			err = r.deleteBackingPod(ctx, inst, pod)
 			if err != nil {
 				if !kerrors.IsNotFound(err) {
 					logger.Error(err, "delete pod")
@@ -381,8 +424,7 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		pod.Status.Phase == core.PodFailed && pod.Status.Reason == _PodReasonUnexpectedAdmissionError {
 		gap := max(pod.CreationTimestamp.Sub(inst.CreationTimestamp.Time), 0)
 		if gap < _InstanceAdmissionFailureRetryWindow {
-			err = r.Client.Delete(ctx, pod,
-				ctrlclix.Terminated)
+			err = r.deleteBackingPod(ctx, inst, pod)
 			if err != nil && !kerrors.IsNotFound(err) {
 				logger.Error(err, "delete admission-rejected pod")
 				return ctrl.Result{}, err
@@ -400,7 +442,11 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if pod == nil {
 		// Recheck before every launch, including previously admitted objects and restarts
 		// after an administrator revoked a grant. Stops and deletion always remain available.
-		if denied := ValidateStudentRoot(inst); denied != nil {
+		denied := ValidateStudentRoot(inst)
+		if denied == nil {
+			denied = ValidateSystemDisk(inst)
+		}
+		if denied != nil {
 			status := workercore.InstanceStatus{Phase: "NotReady", PhaseMessage: denied.Error()}
 			if !kubemeta.DeepEqual(&inst.Status, &status) {
 				inst.Status = status
@@ -484,6 +530,33 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		for _, required := range claimAffinities {
 			injectModelArtifactAffinity(pod, required)
 		}
+		if err = r.attachSystemDisk(ctx, inst, pod, instType.Spec.Acceleratable); err != nil {
+			status := workercore.InstanceStatus{
+				Phase:        "NotReady",
+				PhaseMessage: "Cannot attach the original private system disk. Check storage and runtime configuration.",
+			}
+			var limited *diskThrottleError
+			switch {
+			case errors.As(err, &limited):
+				status.PhaseMessage = "System disk allocation rate limited. Waiting to retry."
+			case errors.Is(err, errDiskQuota):
+				status.PhaseMessage = "System disk quota exceeded. Stop this request and restart after quota becomes available."
+			case errors.Is(err, errDiskForbidden):
+				status.PhaseMessage = "System disk allocation denied. Check storage permissions and the requested capacity."
+			case errors.Is(err, errDiskAllocating):
+				status.PhaseMessage = errDiskAllocating.Error()
+			}
+			if !kubemeta.DeepEqual(&inst.Status, &status) {
+				inst.Status = status
+				if writeErr := r.Client.Status().Update(ctx, inst); writeErr != nil {
+					return ctrl.Result{}, writeErr
+				}
+			}
+			if limited != nil {
+				return ctrl.Result{RequeueAfter: limited.delay}, nil
+			}
+			return ctrl.Result{}, err
+		}
 		err = r.Client.Create(ctx, pod)
 		if err != nil {
 			logger.Error(err, "create pod")
@@ -492,6 +565,12 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	} else if pod.DeletionTimestamp != nil {
 		logger.V(3).Info("previous pod deletion in progress; requeue in 2s")
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+	}
+
+	if inst.Annotations[diskPin] != "" {
+		if err = r.allowDiskScheduling(ctx, inst, pod); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	// Fetch the backing Service.
@@ -1164,6 +1243,11 @@ func alignServiceToInstance(svc, desired *core.Service) bool {
 func (r *InstanceReconciler) SetupController(_ context.Context, opts controller.SetupOptions) error {
 	r.Client = opts.Manager.GetClient()
 	r.APIReader = opts.Manager.GetAPIReader()
+	coreClient, err := corev1client.NewForConfig(opts.Manager.GetConfig())
+	if err != nil {
+		return err
+	}
+	r.diskExec = newModelDeploymentDrainCollector(r.Client, r.APIReader, opts.Manager.GetConfig(), coreClient).execInto
 
 	dedupWindow := ctrlhandlerx.NewDedupWindow[ctrlreconcile.Request]()
 

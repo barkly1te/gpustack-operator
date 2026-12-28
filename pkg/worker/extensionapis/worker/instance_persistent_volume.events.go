@@ -4,6 +4,7 @@ import (
 	"context"
 
 	core "k8s.io/api/core/v1"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -54,6 +55,9 @@ func (h *InstancePersistentVolumeEventsHandler) Destroy() {
 func (h *InstancePersistentVolumeEventsHandler) OnGet(
 	ctx context.Context, key types.NamespacedName, opts ctrlcli.GetOptions,
 ) (runtime.Object, error) {
+	if isSystemClaim(key.Name) {
+		return nil, kerrors.NewNotFound(worker.Resource(_InstancePersistentVolumeResource), key.Name)
+	}
 	pvcMeta := &meta.PartialObjectMetadata{
 		TypeMeta: meta.TypeMeta{
 			Kind:       "PersistentVolumeClaim",

@@ -110,6 +110,9 @@ func (r *InstanceWebhook) ValidateCreate(ctx context.Context, obj runtime.Object
 
 	var errs field.ErrorList
 	// Admission and Pod creation share the original-image and student-image SSH policy.
+	if denied := workerctrl.ValidateSystemDisk(inst); denied != nil {
+		errs = append(errs, denied)
+	}
 	if denied := workerctrl.ValidateStudentRoot(inst); denied != nil {
 		errs = append(errs, denied)
 	}
@@ -178,8 +181,14 @@ func (r *InstanceWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj run
 	starting := stopped && !inst.Spec.Stop
 
 	var errs field.ErrorList
+	if denied := workerctrl.ImmutableSystemDisk(instOld, inst); denied != nil {
+		errs = append(errs, denied)
+	}
 	// Recheck stopped edits and starts. Revocation must not block stops or finalizer updates.
 	if stopped && !kubemeta.DeepEqual(inst.Spec, instOld.Spec) {
+		if denied := workerctrl.ValidateSystemDisk(inst); denied != nil {
+			errs = append(errs, denied)
+		}
 		if denied := workerctrl.ValidateStudentRoot(inst); denied != nil {
 			errs = append(errs, denied)
 		}

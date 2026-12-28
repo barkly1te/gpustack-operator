@@ -244,3 +244,16 @@ func TestStudentRootPortReadiness(t *testing.T) {
 		}
 	}
 }
+
+func TestReservedSystemDiskBlocksPod(t *testing.T) {
+	inst, typ, queue := newInstanceServiceFixture()
+	inst.Spec.Volume = workercore.InstanceVolume{Persistent: &core.LocalObjectReference{Name: "gs-system-private"}}
+	cli := buildInstanceServiceClient(inst, typ, queue)
+	_, err := reconcileInstance(t, cli, inst.Namespace, inst.Name)
+	require.NoError(t, err)
+	key := ctrlcli.ObjectKeyFromObject(inst)
+	require.True(t, kerrors.IsNotFound(cli.Get(t.Context(), key, new(core.Pod))))
+	require.NoError(t, cli.Get(t.Context(), key, inst))
+	assert.Equal(t, "NotReady", inst.Status.Phase)
+	assert.Contains(t, inst.Status.PhaseMessage, "reserved system disk claim")
+}

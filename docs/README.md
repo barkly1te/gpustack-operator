@@ -81,10 +81,10 @@
 
 - ID: `instances`
 - Use for: launch accelerator-backed container workspaces, configure SSH access, pin nodes, and read instance metrics
-- Aliases: `Instance`, `InstanceType`, `SSH`, `workspace`, `student root`, `hostUsers`
+- Aliases: `Instance`, `InstanceType`, `SSH`, `workspace`, `student root`, `hostUsers`, `gpustack-disk-sync`, `VolumeSnapshot`
 - Guides: [GPU Instances](modules/instances/_index.md), [GPU Instance Configuration](modules/instances/configuration.md), [GPU Instance Operations](modules/instances/operations.md), [Accelerator Requests](modules/devices/requests.md), [Instance Metrics Reference](reference/instances-metrics.md)
 - Specs: [SSH instance slicing](../specs/2026-07-04-ssh-instance-accelerator-slicing.md), [Sidecar partition visibility](../specs/2026-07-26-ssh-sidecar-partition-visibility.md), [Node pinning and additional volumes](../specs/2026-07-31-instance-node-pinning-and-additional-volumes.md), [Utilization metrics](../specs/2026-08-07-instance-utilization-metrics.md), [Service preserved across stop](../specs/2026-10-19-preserve-instance-service-across-stop.md), [UB RDMA, Ascend 950 hostPID, and shared RDMA](../specs/2026-12-14-ub-rdma-ascend-950-hostpid-and-shared-rdma.md)
-- Code: [pkg/worker/controllers/worker](../pkg/worker/controllers/worker/), [pkg/worker/extensionapis/worker](../pkg/worker/extensionapis/worker/), [pkg/devicemanager/exporter](../pkg/devicemanager/exporter/), [pkg/kubemetrics](../pkg/kubemetrics/)
+- Code: [pkg/worker/controllers/worker](../pkg/worker/controllers/worker/), [pkg/worker/extensionapis/worker](../pkg/worker/extensionapis/worker/), [pkg/devicemanager/exporter](../pkg/devicemanager/exporter/), [pkg/kubemetrics](../pkg/kubemetrics/), [private system disk](../pkg/worker/systemdisk/), [containerd runtime](../cmd/gpustack-disk-runc/), [system disk CLI](../cmd/gpustack-system-disk/)
 - Related: [Heterogeneous Devices](#heterogeneous-devices), [Model Delivery](#model-delivery)
 - Skills: [e2e](../.agents/skills/gpustack-operator-e2e/SKILL.md)
 
@@ -220,7 +220,7 @@
 | --- | --- |
 | [GPU Instances](modules/instances/_index.md) | Launch accelerator-backed container workspaces and size unit resources |
 | [GPU Instance Configuration](modules/instances/configuration.md) | Configure SSH access, isolated student root, volumes, node pinning, and custom instance types |
-| [GPU Instance Operations](modules/instances/operations.md) | Operate stop/start lifecycles, network isolation, metrics, and logs |
+| [GPU Instance Operations](modules/instances/operations.md) | Operate stop/start lifecycles, private disk checkpoints, network isolation, metrics, and logs |
 
 ### Operations
 

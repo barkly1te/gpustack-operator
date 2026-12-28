@@ -2,6 +2,7 @@ package worker
 
 import (
 	"os"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -14,7 +15,11 @@ import (
 	"k8s.io/utils/ptr"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/worker/systemdisk"
 )
+
+// SystemDiskClaimPrefix reserves PVCs owned exclusively by the runtime.
+const SystemDiskClaimPrefix = "gs-system-"
 
 const studentSSHPort int32 = 2222
 
@@ -25,9 +30,49 @@ var (
 	studentNamespace  = regexp.MustCompile(`^gpustack-user-[1-9][0-9]*$`)
 )
 
-// ValidateStudentRoot checks the launch policy for both in-container SSH paths.
-// Ordinary sidecar and non-SSH workloads retain standard Instance admission.
+// A disk is never a user-requested volume, even on a non-SSH instance or
+// when the disk runtime is disabled. Check both admission and Pod rendering.
+func validateReservedDiskInputs(spec *workercore.InstanceSpec) *field.Error {
+	const mount = systemdisk.Transport
+	conflicts := func(p string) bool {
+		if p == "" {
+			return false
+		}
+		p = path.Clean("/" + p)
+		return p == "/" || p == mount || strings.HasPrefix(p, mount+"/")
+	}
+	reserved := func(ref *core.LocalObjectReference) bool {
+		return ref != nil && strings.HasPrefix(ref.Name, SystemDiskClaimPrefix)
+	}
+	if reserved(spec.Volume.Persistent) {
+		return field.Forbidden(field.NewPath("spec.volume.persistent.name"), "reserved system disk claim")
+	}
+	if conflicts(spec.VolumeMount) {
+		return field.Forbidden(field.NewPath("spec.volumeMount"), "reserved system disk path")
+	}
+	for i := range spec.AdditionalVolumes {
+		v := &spec.AdditionalVolumes[i]
+		p := field.NewPath("spec.additionalVolumes").Index(i)
+		if reserved(v.Persistent) {
+			return field.Forbidden(p.Child("persistent", "name"), "reserved system disk claim")
+		}
+		if conflicts(v.MountPath) {
+			return field.Forbidden(p.Child("mountPath"), "reserved system disk path")
+		}
+	}
+	for i := range spec.Env {
+		if spec.Env[i].Name == systemdisk.Descriptor {
+			return field.Forbidden(field.NewPath("spec.env").Index(i).Child("name"), "reserved system disk descriptor")
+		}
+	}
+	return nil
+}
+
+// ValidateStudentRoot protects private disks and checks both in-container SSH paths.
 func ValidateStudentRoot(inst *workercore.Instance) *field.Error {
+	if denied := validateReservedDiskInputs(&inst.Spec); denied != nil {
+		return denied
+	}
 	spec := &inst.Spec
 	mode := instanceSSHModeFor(spec)
 	switch mode {

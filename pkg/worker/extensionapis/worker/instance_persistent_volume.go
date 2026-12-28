@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	core "k8s.io/api/core/v1"
 	storage "k8s.io/api/storage/v1"
@@ -24,12 +25,18 @@ import (
 	"gpustack.ai/gpustack/pkg/systemmeta"
 	"gpustack.ai/gpustack/pkg/utils/ctrlclix"
 	"gpustack.ai/gpustack/pkg/utils/gox"
+	workerctrl "gpustack.ai/gpustack/pkg/worker/controllers/worker"
 )
 
 const (
 	_InstancePersistentVolumeResource = "instancepersistentvolumes"
 	_InstancePersistentVolumeKind     = "InstancePersistentVolume"
 )
+
+// System claims are private even if a workspace label is applied accidentally.
+func isSystemClaim(name string) bool {
+	return strings.HasPrefix(name, workerctrl.SystemDiskClaimPrefix)
+}
 
 // InstancePersistentVolumeHandler handles v1.InstancePersistentVolume objects.
 //
@@ -125,6 +132,10 @@ const (
 
 func (h *InstancePersistentVolumeHandler) OnCreate(ctx context.Context, obj runtime.Object, opts ctrlcli.CreateOptions) (runtime.Object, error) {
 	instPV := obj.(*worker.InstancePersistentVolume)
+	if isSystemClaim(instPV.Name) || isSystemClaim(instPV.GenerateName) {
+		return nil, kerrors.NewForbidden(worker.Resource(_InstancePersistentVolumeResource), instPV.Name,
+			fmt.Errorf("reserved system disk claim"))
+	}
 
 	// Validate.
 	var stgClass *storage.StorageClass
@@ -253,6 +264,10 @@ func (h *InstancePersistentVolumeHandler) OnWatch(ctx context.Context, opts ctrl
 					continue
 				}
 
+				if isSystemClaim(pvc.Name) {
+					continue
+				}
+
 				// Process bookmark.
 				if e.Type == watch.Bookmark {
 					systemmeta.UnnoteResource(pvc)
@@ -283,6 +298,10 @@ func (h *InstancePersistentVolumeHandler) OnWatch(ctx context.Context, opts ctrl
 }
 
 func (h *InstancePersistentVolumeHandler) OnGet(ctx context.Context, key types.NamespacedName, opts ctrlcli.GetOptions) (runtime.Object, error) {
+	if isSystemClaim(key.Name) {
+		return nil, kerrors.NewNotFound(worker.Resource(_InstancePersistentVolumeResource), key.Name)
+	}
+
 	// Get.
 	pvc := &core.PersistentVolumeClaim{
 		ObjectMeta: meta.ObjectMeta{
@@ -308,6 +327,9 @@ func (h *InstancePersistentVolumeHandler) OnUpdate(
 	ctx context.Context, obj, oldObj runtime.Object, opts ctrlcli.UpdateOptions,
 ) (runtime.Object, error) {
 	instPV, instPVOld := obj.(*worker.InstancePersistentVolume), oldObj.(*worker.InstancePersistentVolume)
+	if isSystemClaim(instPV.Name) || isSystemClaim(instPVOld.Name) {
+		return nil, kerrors.NewNotFound(worker.Resource(_InstancePersistentVolumeResource), instPVOld.Name)
+	}
 
 	// Validate.
 	var errs field.ErrorList
@@ -358,6 +380,10 @@ func (h *InstancePersistentVolumeHandler) OnUpdate(
 func (h *InstancePersistentVolumeHandler) OnDelete(ctx context.Context, obj runtime.Object, opts ctrlcli.DeleteOptions) error {
 	instPV := obj.(*worker.InstancePersistentVolume)
 
+	if isSystemClaim(instPV.Name) {
+		return kerrors.NewNotFound(worker.Resource(_InstancePersistentVolumeResource), instPV.Name)
+	}
+
 	// Delete.
 	pvc := &core.PersistentVolumeClaim{ObjectMeta: instPV.ObjectMeta}
 	return h.Client.Delete(ctx, pvc, &opts)
@@ -398,7 +424,7 @@ func convertPersistentVolumeClaimFromInstancePersistentVolume(instPV *worker.Ins
 }
 
 func convertInstancePersistentVolumeFromPersistentVolumeClaim(pvc *core.PersistentVolumeClaim) *worker.InstancePersistentVolume {
-	if pvc == nil {
+	if pvc == nil || isSystemClaim(pvc.Name) {
 		return nil
 	}
 
