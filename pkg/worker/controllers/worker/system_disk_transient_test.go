@@ -271,6 +271,45 @@ func TestSystemDiskRejectsChangedCandidate(t *testing.T) {
 		require.NoError(t, r.Client.Get(ctx, key, first))
 		require.NoError(t, r.Client.Get(ctx, ctrlcli.ObjectKeyFromObject(pod), pod))
 	}
+
+	// Exercise deletion through the API after the identity checks succeed.
+	r.APIReader = reader
+	client := r.Client
+	rejected := &snapshotDeleteConflict{Client: client}
+	r.Client = rejected
+	before := inst.Annotations[diskNextSnapshot]
+	_, err = r.stopDiskPod(ctx, inst, l)
+	require.True(t, kerrors.IsConflict(err))
+	require.ErrorIs(t, err, errSnapshotLimit)
+	require.NotNil(t, rejected.preconditions)
+	require.NotNil(t, rejected.preconditions.UID)
+	require.NotNil(t, rejected.preconditions.ResourceVersion)
+	require.Equal(t, first.GetUID(), *rejected.preconditions.UID)
+	require.Equal(t, first.GetResourceVersion(), *rejected.preconditions.ResourceVersion)
+	require.Equal(t, before, inst.Annotations[diskNextSnapshot])
+
+	r.Client = client
+	first.SetFinalizers([]string{"example.org/csi-cleanup"})
+	require.NoError(t, client.Update(ctx, first))
+	for range 2 {
+		_, err = r.stopDiskPod(ctx, inst, l)
+		require.ErrorIs(t, err, errSnapshotLimit)
+		require.NoError(t, client.Get(ctx, key, first))
+		require.NotNil(t, first.GetDeletionTimestamp())
+		require.NoError(t, client.Get(ctx, ctrlcli.ObjectKeyFromObject(inst), inst))
+		require.Equal(t, before, inst.Annotations[diskNextSnapshot])
+		require.NoError(t, client.Get(ctx, ctrlcli.ObjectKeyFromObject(pod), pod))
+	}
+}
+
+type snapshotDeleteConflict struct {
+	ctrlcli.Client
+	preconditions *meta.Preconditions
+}
+
+func (c *snapshotDeleteConflict) Delete(_ context.Context, obj ctrlcli.Object, opts ...ctrlcli.DeleteOption) error {
+	c.preconditions = new(ctrlcli.DeleteOptions).ApplyOptions(opts).Preconditions
+	return kerrors.NewConflict(core.Resource("volumesnapshots"), obj.GetName(), errors.New("snapshot changed"))
 }
 
 func TestSystemDiskLongRetryAfter(t *testing.T) {
