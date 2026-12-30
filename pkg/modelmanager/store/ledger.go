@@ -65,6 +65,11 @@ func (s *Store) WriteRef(r Ref) error {
 // Cancellation stops waiting for the claim locks without recording a reference.
 // Once the locks are held, the ledger write finishes or returns its own I/O error.
 func (s *Store) Claim(ctx context.Context, r Ref) (bool, error) {
+	return s.ClaimTree(ctx, r, nil)
+}
+
+// ClaimTree restricts a retry to the directory actually mounted, even if the ledger was lost.
+func (s *Store) ClaimTree(ctx context.Context, r Ref, mounted fs.FileInfo) (bool, error) {
 	if err := s.lockClaimMu(ctx); err != nil {
 		return false, err
 	}
@@ -75,8 +80,17 @@ func (s *Store) Claim(ctx context.Context, r Ref) (bool, error) {
 	}
 	defer unlock()
 
-	if !s.IsPublished(r.Hex) {
+	if !s.IsPublished(r.Hex) || !sameDirectory(s.PublishedTree(r.Hex), mounted) {
 		return false, nil
+	}
+	if r.TargetPath != "" {
+		if old, found, err := s.ReadRef(r.VolumeID); err != nil {
+			return false, err
+		} else if found && (old.VolumeID != r.VolumeID || old.TargetPath != r.TargetPath || old.Hex != r.Hex) {
+			return false, fmt.Errorf("volume %q already references another target or tree", r.VolumeID)
+		} else if found && mounted != nil {
+			return true, nil
+		}
 	}
 	if err := s.WriteRef(r); err != nil {
 		return false, err

@@ -136,6 +136,7 @@ gpustack-operator model-manager --node-name="$(hostname)" --cache-root=/mnt/mode
 | `--node-name` | — | Target `Node` and `NodeModelStore` name. |
 | `--kubelet-dir` | `/var/lib/kubelet` | Kubelet root containing `pods` mount directories. |
 | `--cache-root` | `/var/lib/gpustack/models` | Host directory storing cached model trees. |
+| `--secondary-cache-root` | unset | Existing dedicated filesystem for verified model replicas. CSI uses it when the primary cache misses. |
 | `--csi-socket` | `<kubelet-dir>/plugins/model.csi.gpustack.ai/csi.sock` | CSI Unix domain socket path. |
 | `--secure-port` | `32444` | HTTPS port serving `/metrics`, `/readyz`, and `/livez`. |
 

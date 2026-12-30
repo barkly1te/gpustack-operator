@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -32,6 +33,10 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sys/unix"
+
+	"gpustack.ai/gpustack/pkg/modelartifact"
+	"gpustack.ai/gpustack/pkg/modelmanager/download"
 	"gpustack.ai/gpustack/pkg/utils/json"
 )
 
@@ -212,6 +217,11 @@ func (s *Store) IsPublished(hex string) bool {
 	return err == nil
 }
 
+func sameDirectory(path string, want os.FileInfo) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.IsDir() && (want == nil || os.SameFile(info, want))
+}
+
 // ReadMarker reads hex's marker.
 func (s *Store) ReadMarker(hex string) (Marker, error) {
 	var m Marker
@@ -318,6 +328,18 @@ func (s *Store) trashUnreferenced(ctx context.Context, hex string) (string, erro
 		return "", nil
 	}
 
+	// A long copy must not hold the global claims lock. Skip an active generation without waiting.
+	generation, err := OpenDirNoFollow(filepath.Dir(s.PublishedTree(hex)))
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = generation.Close() }()
+	if err := unix.Flock(int(generation.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return "", nil
+		}
+		return "", err
+	}
 	return s.trashPublished(hex)
 }
 
@@ -430,6 +452,11 @@ type Attempt struct {
 // recent one is carried into the new attempt's directory, so a download resumes rather than
 // restarts; it is renamed, never copied, and the caller has made sure no earlier attempt is running.
 func (s *Store) NewAttempt(hex string) (*Attempt, error) {
+	return s.newAttempt(hex, true)
+}
+
+// Replica copies start fresh, leaving unrelated partial downloads for the collector.
+func (s *Store) newAttempt(hex string, resume bool) (*Attempt, error) {
 	if !hexDigestPattern.MatchString(hex) {
 		return nil, fmt.Errorf("digest %q is not 64 hexadecimal digits", hex)
 	}
@@ -447,7 +474,7 @@ func (s *Store) NewAttempt(hex string) (*Attempt, error) {
 
 	a := &Attempt{store: s, Hex: hex, Number: number}
 	dir := s.attemptDir(hex, number)
-	if previous > 0 {
+	if resume && previous > 0 {
 		if err := os.Rename(s.attemptDir(hex, previous), dir); err != nil {
 			return nil, err
 		}
@@ -567,6 +594,136 @@ func (a *Attempt) Publish(m Marker) error {
 	_ = os.Remove(filepath.Join(a.store.root, partialDir, a.Hex))
 
 	return nil
+}
+
+// CopyPublishedReplica verifies a model tree against its published manifest and atomically
+// publishes a copy in a distinct cache store. The source and its references remain in place.
+// The caller owns the destination store and must coordinate other writers to the same root.
+func (s *Store) CopyPublishedReplica(ctx context.Context, hex string, dst *Store) error {
+	return s.copyPublishedReplica(ctx, hex, dst, (*os.File).Sync)
+}
+
+func (s *Store) copyPublishedReplica(ctx context.Context, hex string, dst *Store, syncFile func(*os.File) error) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if dst == nil || !hexDigestPattern.MatchString(hex) {
+		return fs.ErrInvalid
+	}
+	unlock, ok := dst.TryLockAttempt(hex)
+	if !ok {
+		return fmt.Errorf("cache replica %s has an active destination attempt", hex)
+	}
+	defer unlock()
+
+	if _, err := os.Lstat(filepath.Dir(dst.PublishedTree(hex))); err == nil {
+		return fs.ErrExist
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	// Pin just this generation against GC. Closing the descriptor releases the pin even on process exit.
+	generation, err := OpenDirNoFollow(filepath.Dir(s.PublishedTree(hex)))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = generation.Close() }()
+	if err := unix.Flock(int(generation.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+		return err
+	}
+	pinned, err := generation.Stat()
+	if err != nil || !sameDirectory(generation.Name(), pinned) {
+		return fs.ErrNotExist
+	}
+	marker, err := s.ReadMarker(hex)
+	if err != nil {
+		return err
+	}
+	a, err := dst.newAttempt(hex, false)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, removeAllWritable(a.Dir())) }()
+	if err := verifyReplicaTree(ctx, generation.Name(), hex, marker, a, syncFile); err != nil {
+		return err
+	}
+	// Reopen the staged files and listing after every writer has closed.
+	if err := verifyReplicaTree(ctx, a.Dir(), hex, marker, nil, nil); err != nil {
+		return err
+	}
+	return a.Publish(marker)
+}
+
+// VerifyReplica rechecks a claimed model before a new bind, including changes since publication.
+func (s *Store) VerifyReplica(ctx context.Context, hex string, marker Marker) error {
+	return verifyReplicaTree(ctx, filepath.Dir(s.PublishedTree(hex)), hex, marker, nil, nil)
+}
+
+// An optional destination receives the bytes as they are verified.
+func verifyReplicaTree(ctx context.Context, dir, hex string, marker Marker, dst *Attempt, syncFile func(*os.File) error) error {
+	root, err := OpenDirNoFollow(filepath.Join(dir, treeDir))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	var listing struct {
+		Digest, Kind string
+		Entries      []modelartifact.ManifestEntry
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(raw, &listing); err != nil {
+		return err
+	}
+	manifest, err := modelartifact.NewManifest(listing.Entries)
+	if err != nil {
+		return err
+	}
+	if HexOf(marker.Digest) != hex || listing.Digest != marker.Digest || manifest.Digest != marker.Digest ||
+		manifest.SizeBytes != marker.SizeBytes || manifest.FileCount != marker.FileCount ||
+		(marker.Kind != "" && marker.Kind != MarkerKindModel) || (listing.Kind != "" && listing.Kind != MarkerKindModel) {
+		return errors.New("replica manifest does not match the published model")
+	}
+	for _, entry := range manifest.Entries {
+		if err := transferReplicaFile(ctx, root, entry, dst, syncFile); err != nil {
+			return fmt.Errorf("verify replica file %q: %w", entry.Path, err)
+		}
+	}
+	if dst != nil {
+		return writeFileSync(filepath.Join(dst.Dir(), "manifest.json"), raw)
+	}
+	return ctx.Err()
+}
+
+func transferReplicaFile(ctx context.Context, root *os.File, entry modelartifact.ManifestEntry, dst *Attempt, syncFile func(*os.File) error) error {
+	f, size, err := OpenRelRegularSingleLink(root, entry.Path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	if size != entry.Size {
+		return fmt.Errorf("file size %d does not match manifest size %d", size, entry.Size)
+	}
+	if dst == nil {
+		return download.VerifyContent(ctx, f, entry.Digest, size)
+	}
+	path, err := dst.FilePath(entry.Path)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), workingDirMode); err != nil {
+		return err
+	}
+	out, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, workingFileMode)
+	if err != nil {
+		return err
+	}
+	err = download.VerifyContent(ctx, io.TeeReader(f, out), entry.Digest, size)
+	if err == nil {
+		err = syncFile(out)
+	}
+	return errors.Join(err, out.Close())
 }
 
 func writeFileSync(path string, b []byte) error {

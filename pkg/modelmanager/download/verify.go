@@ -1,6 +1,7 @@
 package download
 
 import (
+	"context"
 	"crypto/sha1" // nolint: gosec // the git blob id of a non-LFS file is a SHA-1 by git's definition.
 	"crypto/sha256"
 	"encoding"
@@ -66,6 +67,26 @@ func (v *verifier) check(path string) error {
 	}
 
 	return nil
+}
+
+// VerifyContent reads a file stream and checks its size and digest against the manifest.
+func VerifyContent(ctx context.Context, r io.Reader, digest string, size int64) error {
+	v, err := newVerifier(digest, size)
+	if err != nil {
+		return err
+	}
+	buf := make([]byte, 128<<10)
+	chunk := &io.LimitedReader{R: r}
+	for ctx.Err() == nil {
+		chunk.N = 1 << 20
+		if _, err := io.CopyBuffer(v, chunk, buf); err != nil {
+			return err
+		}
+		if chunk.N > 0 {
+			return v.check("cache replica")
+		}
+	}
+	return ctx.Err()
 }
 
 // ResumableOffset is what a download of a file at dest with its checkpoint at path carries over

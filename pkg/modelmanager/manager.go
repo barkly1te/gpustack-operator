@@ -48,6 +48,8 @@ type Manager struct {
 	Manager *manager.Manager
 	Store   *store.Store
 
+	SecondaryCacheRoot string
+
 	NodeName   string
 	KubeletDir string
 	CSISocket  string
@@ -158,6 +160,10 @@ func (m *Manager) Start(ctx context.Context) error {
 		Materializer: materializer,
 		Events:       reporter,
 	}
+	// Finish both ledgers before CSI can unpublish targets or the collector can run.
+	if err := m.rebuild(ctx, d); err != nil {
+		return fmt.Errorf("rebuild references: %w", err)
+	}
 
 	gp := gox.GroupWithContextIn(ctx)
 	gp.Go(func(ctx context.Context) error {
@@ -173,9 +179,6 @@ func (m *Manager) Start(ctx context.Context) error {
 	gp.Go(func(ctx context.Context) error {
 		if err := m.Manager.WaitForReady(ctx); err != nil {
 			return fmt.Errorf("wait for manager ready: %w", err)
-		}
-		if err := m.rebuild(ctx); err != nil {
-			return fmt.Errorf("rebuild references: %w", err)
 		}
 		// Every mount reads its artifact from these informers: started and synced here, before the
 		// plugin serves, a mount never waits on a first sync.
@@ -261,7 +264,7 @@ func (m *Manager) newReporter(
 // rebuild reconstructs the references from the node's mounts and the ledger, and removes what an
 // interrupted removal left. A caller whose context is done stops waiting for the claim locks and
 // rewrites nothing; once the rewrite begins it runs to completion or fails on its own I/O errors.
-func (m *Manager) rebuild(ctx context.Context) error {
+func (m *Manager) rebuild(ctx context.Context, d *driver.Driver) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -287,6 +290,22 @@ func (m *Manager) rebuild(ctx context.Context) error {
 	}
 	klog.InfoS("rebuilt references", "kept", len(rebuilt.Kept), "corrected", len(rebuilt.Corrected),
 		"adopted", len(rebuilt.Adopted), "dropped", len(rebuilt.Dropped))
+
+	if m.SecondaryCacheRoot != "" {
+		secondaryDevice, err := store.Device(m.SecondaryCacheRoot)
+		if err != nil {
+			return err
+		}
+		if secondaryDevice == device {
+			return fmt.Errorf("the secondary cache must be on a separate filesystem")
+		}
+		d.SecondaryStore, err = store.Open(m.SecondaryCacheRoot)
+		if err != nil {
+			return err
+		}
+		_, err = d.SecondaryStore.Rebuild(ctx, mounts, secondaryDevice)
+		return err
+	}
 
 	return nil
 }

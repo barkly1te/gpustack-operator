@@ -26,6 +26,8 @@ type Config struct {
 	KubeletDir string
 	CacheRoot  string
 	CSISocket  string
+
+	SecondaryCacheRoot string
 	// ModelTransferStateRoot is the source broker's ledger root the reporter reads.
 	ModelTransferStateRoot string
 
@@ -66,6 +68,7 @@ func (c *Config) Apply(ctx context.Context) (*Manager, error) {
 	return &Manager{
 		Manager:                mgr,
 		Store:                  st,
+		SecondaryCacheRoot:     c.SecondaryCacheRoot,
 		NodeName:               c.NodeName,
 		KubeletDir:             c.KubeletDir,
 		CSISocket:              c.CSISocket,

@@ -31,6 +31,8 @@ type Options struct {
 	KubeletDir string
 	CacheRoot  string
 	CSISocket  string
+
+	SecondaryCacheRoot string
 	// ModelTransferStateRoot is the source broker's durable ledger root, read by the
 	// reporter to write the NodeModelStore's ModelTransfer status. The source runtime
 	// is a separate process; this is the only path through which its state
@@ -82,6 +84,8 @@ func (o *Options) AddFlags(fs *pflag.FlagSet) {
 		"the kubelet's root directory, whose pods directory holds the volume targets.")
 	fs.StringVar(&o.CacheRoot, "cache-root", o.CacheRoot,
 		"the node's model cache directory.")
+	fs.StringVar(&o.SecondaryCacheRoot, "secondary-cache-root", o.SecondaryCacheRoot,
+		"an existing cache directory on a separate filesystem for verified model replicas.")
 	fs.StringVar(&o.ModelTransferStateRoot, "model-transfer-state-root", o.ModelTransferStateRoot,
 		"the source broker's durable ledger root, read to report the node's source generations; empty reports none.")
 	fs.StringVar(&o.CSISocket, "csi-socket", o.CSISocket,
@@ -119,6 +123,8 @@ func (o *Options) Validate(ctx context.Context) error {
 		return errors.New("--kubelet-dir: must be absolute")
 	case !filepath.IsAbs(o.CacheRoot):
 		return errors.New("--cache-root: must be absolute")
+	case o.SecondaryCacheRoot != "" && !filepath.IsAbs(o.SecondaryCacheRoot):
+		return errors.New("--secondary-cache-root: must be absolute")
 	case o.ModelTransferStateRoot != "" && !filepath.IsAbs(o.ModelTransferStateRoot):
 		return errors.New("--model-transfer-state-root: must be absolute")
 	case o.CSISocket != "" && !filepath.IsAbs(o.CSISocket):
@@ -202,6 +208,7 @@ func (o *Options) Complete(ctx context.Context) (*Config, error) {
 		NodeName:               o.NodeName,
 		KubeletDir:             filepath.Clean(o.KubeletDir),
 		CacheRoot:              filepath.Clean(o.CacheRoot),
+		SecondaryCacheRoot:     o.SecondaryCacheRoot,
 		ModelTransferStateRoot: modelTransferStateRoot,
 		CSISocket:              socket,
 		PeerSync:               peerSync,
