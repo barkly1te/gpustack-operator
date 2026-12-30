@@ -98,6 +98,17 @@ func diskIdentity(inst *workercore.Instance) (*systemdisk.Launch, error) {
 	return launch, nil
 }
 
+// New claims always request 50 GiB. Changing this setting cannot resize an
+// existing claim or prevent the worker from reusing a pinned legacy claim.
+func newDiskRequest() (resource.Quantity, error) {
+	want := resource.MustParse("50Gi")
+	request, err := resource.ParseQuantity(os.Getenv(diskRequest))
+	if err != nil || request.Cmp(want) != 0 {
+		return resource.Quantity{}, errors.New("new system disks require a storage request of 50 GiB")
+	}
+	return want, nil
+}
+
 // ValidateSystemDisk runs both at admission and at Pod creation. The Server
 // supplies the three IDs. Workload instructions cannot choose the CSI mount.
 func ValidateSystemDisk(inst *workercore.Instance) *field.Error {
@@ -125,8 +136,12 @@ func ValidateSystemDisk(inst *workercore.Instance) *field.Error {
 	if spec.Resources != nil && spec.Resources.Accelerator != nil && spec.Resources.Accelerator.Sign() > 0 {
 		runtimeName = os.Getenv(diskGPU)
 	}
-	request, err := resource.ParseQuantity(os.Getenv(diskRequest))
-	if !validSaveConfig() || err != nil || request.Sign() <= 0 || len(validation.IsDNS1123Subdomain(os.Getenv(diskStorage))) > 0 ||
+	if inst.Annotations[diskPin] == "" {
+		if _, err = newDiskRequest(); err != nil {
+			return fail(err.Error())
+		}
+	}
+	if !validSaveConfig() || len(validation.IsDNS1123Subdomain(os.Getenv(diskStorage))) > 0 ||
 		len(validation.IsDNS1123Subdomain(runtimeName)) > 0 {
 		return fail("private disk storage or runtime not configured")
 	}
@@ -319,9 +334,9 @@ func (r *InstanceReconciler) resolveDiskClaim(ctx context.Context,
 		if ptr.Deref(sc.ReclaimPolicy, core.PersistentVolumeReclaimDelete) != core.PersistentVolumeReclaimDelete {
 			return nil, errors.New("system disks require a delete reclaim policy")
 		}
-		req, parseErr := resource.ParseQuantity(os.Getenv(diskRequest))
-		if parseErr != nil || req.Sign() <= 0 {
-			return nil, errors.New("invalid system storage request")
+		req, requestErr := newDiskRequest()
+		if requestErr != nil {
+			return nil, requestErr
 		}
 		// Provide garbage collection for a late reply even if the Instance
 		// disappears. Never let GC own a disk that a Pod can already write.

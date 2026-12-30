@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -67,4 +68,45 @@ func TestReservedDiskInputs(t *testing.T) {
 			require.ErrorContains(t, err, "reserved system disk")
 		})
 	}
+}
+
+func TestSystemDiskCapacityAdmission(t *testing.T) {
+	const registry = "registry.example:5000"
+	const run = "bbbbbbbbbbbb4bbb8bbbbbbbbbbbbbbb"
+	digest := "@sha256:" + strings.Repeat("a", 64)
+	t.Setenv("GPUSTACK_STUDENT_ROOT_NAMESPACES", "all-personal")
+	t.Setenv("GPUSTACK_INSTANCE_SSH_REGISTRY", registry)
+	t.Setenv("GPUSTACK_INSTANCE_SSH_RUNTIME", registry+"/login"+digest)
+	t.Setenv("GPUSTACK_SYSTEM_DISK_STORAGE_CLASS", "exclusive")
+	t.Setenv("GPUSTACK_SYSTEM_DISK_RUNTIME", "disk")
+	t.Setenv("GPUSTACK_SYSTEM_DISK_SYNC_IMAGE", registry+"/sync"+digest)
+	t.Setenv("GPUSTACK_SYSTEM_DISK_SNAPSHOT_CLASS", "")
+	h := newInstanceWebhook(&worker.InstanceType{ObjectMeta: meta.ObjectMeta{Name: "cpu"}})
+	inst := webhookInstance("probe", "cpu")
+	inst.Namespace = "gpustack-user-1"
+	inst.Spec.Image = registry + "/base" + digest
+	inst.Spec.VolumeMount = "/workspace"
+	inst.Spec.Volume = workercore.InstanceVolume{Persistent: &core.LocalObjectReference{Name: "files"}}
+	inst.Spec.Env = []workercore.InstanceEnvVar{
+		{Name: "GPUSTACK_ENVIRONMENT_ID", Value: "aaaaaaaaaaaa4aaabaaaaaaaaaaaaaaa"},
+		{Name: "GPUSTACK_SYSTEM_DISK_ORIGIN", Value: run},
+		{Name: "GPUSTACK_RUN_ID", Value: run},
+	}
+	t.Setenv("GPUSTACK_SYSTEM_DISK_REQUEST", "50Gi")
+	_, err := h.ValidateCreate(t.Context(), inst)
+	require.NoError(t, err)
+	t.Setenv("GPUSTACK_SYSTEM_DISK_REQUEST", "100Gi")
+	_, err = h.ValidateCreate(t.Context(), inst)
+	require.True(t, kerrors.IsInvalid(err))
+	require.ErrorContains(t, err, "50 GiB")
+
+	inst.Annotations = map[string]string{"gpustack.ai/system-disk-uid": "disk-id"}
+	stopped := inst.DeepCopy()
+	stopped.Spec.Stop = true
+	stopped.Status.Phase = workerctrl.InstancePhaseStopped
+	_, err = h.ValidateUpdate(t.Context(), inst, stopped)
+	require.NoError(t, err)
+	inst.Spec.Env[2].Value = "cccccccccccc4ccc8ccccccccccccccc"
+	_, err = h.ValidateUpdate(t.Context(), stopped, inst)
+	require.NoError(t, err)
 }

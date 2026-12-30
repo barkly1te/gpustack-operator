@@ -33,7 +33,7 @@ func diskFixture(t *testing.T) (*workercore.Instance, *InstanceReconciler, *core
 	t.Setenv(diskRuntime, "disk")
 	t.Setenv(snapshotClass, "")
 	t.Setenv(diskSyncImage, "example.org/sync@sha256:"+strings.Repeat("a", 64))
-	t.Setenv(diskRequest, "1Gi")
+	t.Setenv(diskRequest, "50Gi")
 	t.Setenv(diskGPU, "")
 	inst.Spec.Volume = workercore.InstanceVolume{Persistent: &core.LocalObjectReference{Name: "files"}}
 	const first = "bbbbbbbbbbbb4bbb8bbbbbbbbbbbbbbb"
@@ -155,7 +155,7 @@ func TestSystemDiskFailsClosed(t *testing.T) {
 }
 
 func TestSystemDiskSeparateCapacity(t *testing.T) {
-	for _, size := range []string{"39G", "40G", "41G", "64Gi", "128Gi"} {
+	for _, size := range []string{"50Gi", "51200Mi", "53687091200"} {
 		t.Run(size, func(t *testing.T) {
 			inst, r, pod := diskFixture(t)
 			t.Setenv(diskRequest, size)
@@ -166,9 +166,52 @@ func TestSystemDiskSeparateCapacity(t *testing.T) {
 			require.NoError(t, err)
 			pvc, err := r.diskClaim(t.Context(), inst, l)
 			require.NoError(t, err)
-			capacity := pvc.Spec.Resources.Requests[core.ResourceStorage]
-			require.Equal(t, 0, capacity.Cmp(resource.MustParse(size)))
+			require.Zero(t, pvc.Spec.Resources.Requests.Storage().Cmp(resource.MustParse("50Gi")))
 			require.Equal(t, "15Gi", inst.Spec.Resources.LocalStorage.String())
+		})
+	}
+}
+
+func TestSystemDiskRejectsOtherRequests(t *testing.T) {
+	for _, size := range []string{"", "bad", "0", "-50Gi", "40Gi", "50G", "53687091199", "53687091201", "100Gi", "1Ti"} {
+		t.Run(size, func(t *testing.T) {
+			inst, r, pod := diskFixture(t)
+			t.Setenv(diskRequest, size)
+			require.NotNil(t, ValidateSystemDisk(inst))
+			require.ErrorContains(t, r.attachSystemDisk(t.Context(), inst, pod, false), "50 GiB")
+			require.Empty(t, inst.Annotations[diskCreating])
+			pvcs := new(core.PersistentVolumeClaimList)
+			require.NoError(t, r.Client.List(t.Context(), pvcs))
+			require.Empty(t, pvcs.Items)
+
+			inst.Spec.Env = nil
+			require.Nil(t, ValidateSystemDisk(inst))
+			require.NoError(t, r.attachSystemDisk(t.Context(), inst, pod, false))
+		})
+	}
+}
+
+func TestSystemDiskReusesLegacyCapacity(t *testing.T) {
+	for _, size := range []string{"40Gi", "128Gi"} {
+		t.Run(size, func(t *testing.T) {
+			ctx := t.Context()
+			inst, r, pod := diskFixture(t)
+			l, err := diskIdentity(inst)
+			require.NoError(t, err)
+			claim, err := r.diskClaim(ctx, inst, l)
+			require.NoError(t, err)
+			// Model an older installation with a pinned, differently sized claim.
+			claim.Spec.Resources.Requests[core.ResourceStorage] = resource.MustParse(size)
+			require.NoError(t, r.Client.Update(ctx, claim))
+
+			inst.Spec.Env[2].Value = "cccccccccccc4ccc8ccccccccccccccc"
+			t.Setenv(diskRequest, "100Gi")
+			require.Nil(t, ValidateSystemDisk(inst))
+			require.NoError(t, r.attachSystemDisk(ctx, inst, pod, false))
+			actual := new(core.PersistentVolumeClaim)
+			require.NoError(t, r.Client.Get(ctx, ctrlcli.ObjectKeyFromObject(claim), actual))
+			require.Equal(t, claim.UID, actual.UID)
+			require.Zero(t, actual.Spec.Resources.Requests.Storage().Cmp(resource.MustParse(size)))
 		})
 	}
 }
