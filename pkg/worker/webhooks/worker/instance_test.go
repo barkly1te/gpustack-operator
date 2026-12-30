@@ -26,6 +26,7 @@ import (
 	worker "gpustack.ai/gpustack/api/worker/v1"
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/kubeclients/kubernetes/scheme"
+	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/setting"
 	"gpustack.ai/gpustack/pkg/setting/settingtest"
 	"gpustack.ai/gpustack/pkg/system"
@@ -1897,7 +1898,7 @@ func TestInstanceWebhook_Default_SlicedPercentages(t *testing.T) {
 // percentage takes the whole card's unit.
 func TestInstanceWebhook_Default_SlicedUnitScaling(t *testing.T) {
 	// Default reads the overcommit setting through the loopback client; point it at an empty
-	// fake cluster so it falls back to its default (which recomputes CPU/RAM regardless).
+	// fake cluster so it falls back to its default.
 	system.LoopbackCtrlClient.Configure(ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).Build())
 
 	const typeName = "sliced-a10g"
@@ -2136,7 +2137,7 @@ func TestInstanceWebhook_ValidateCreate_WholeCardOnASaturatedPool(t *testing.T) 
 // like a non-sliceable type — not by a single card's slice fraction.
 func TestInstanceWebhook_Default_WholeCardScaling(t *testing.T) {
 	// Default reads the overcommit setting through the loopback client; point it at an empty
-	// fake cluster so it falls back to its default (which recomputes CPU/RAM regardless).
+	// fake cluster so it falls back to its default.
 	system.LoopbackCtrlClient.Configure(ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).Build())
 
 	const typeName = "sliced-a10g"
@@ -2927,6 +2928,123 @@ func TestInstanceWebhook_ValidateUpdate_Interface(t *testing.T) {
 				return
 			}
 			assert.NoError(t, err)
+		})
+	}
+}
+
+func TestWholeCardAdmission(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, cpu, ram, wantCPU, wantRAM, invalid string
+		overcommit                                string
+	}{
+		{"explicit limits", "16", "64Gi", "16", "64Gi", "", "true"},
+		{"independent CPU default", "0", "48Gi", "32", "48Gi", "", "true"},
+		{"independent RAM default", "12", "0", "12", "80Gi", "", "true"},
+		{"no overcommit", "16", "64Gi", "16", "64Gi", "", "false"},
+		{"above CPU cap", "33", "48Gi", "33", "48Gi", "cpu", "true"},
+		{"above RAM cap", "12", "81Gi", "12", "81Gi", "ram", "true"},
+		{"negative CPU", "-1", "48Gi", "-1", "48Gi", "cpu", "true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settingtest.MergeDelegatedSettings(t, map[string]string{settings.InstanceGeneralResourcesOvercommit.Name(): tc.overcommit})
+			it := &worker.InstanceType{
+				ObjectMeta: meta.ObjectMeta{Name: "gpu"},
+				Spec:       workercore.InstanceTypeSpec{Acceleratable: true, UnitResources: workercore.InstanceTypeUnitResources{CPU: "16", RAM: "40Gi"}},
+				Status:     workercore.InstanceTypeStatus{Detail: sliceableDetail, Accelerator: workercore.InstanceTypeResource{Capacity: resource.MustParse("4")}},
+			}
+			w := newInstanceWebhook(it)
+			inst := webhookInstance("inst", it.Name)
+			inst.Spec.Resources = &workercore.InstanceResources{
+				Accelerator: ptr.To(resource.MustParse("2")), CPU: resource.MustParse(tc.cpu), RAM: resource.MustParse(tc.ram),
+			}
+			require.NoError(t, w.Default(ctx, inst))
+			r := inst.Spec.Resources
+			assert.Zero(t, r.CPU.Cmp(resource.MustParse(tc.wantCPU)))
+			assert.Zero(t, r.RAM.Cmp(resource.MustParse(tc.wantRAM)))
+			_, err := w.ValidateCreate(ctx, inst)
+			if tc.invalid != "" {
+				require.True(t, kerrors.IsInvalid(err))
+				assert.Contains(t, err.Error(), "spec.resources."+tc.invalid)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestInstanceSingleNodePlacement(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, overcommit, pin string
+		cards                 []int
+		capacity              string
+		reject                bool
+	}{
+		{"two single-card nodes", "true", "", []int{1, 1}, "2", true},
+		{"incomplete inventory", "true", "", []int{1}, "3", false},
+		{"busy dual-card node", "true", "", []int{2, 2}, "4", false},
+		{"one node has CPU, the other RAM", "false", "", []int{2, 2}, "4", true},
+		{"pin excludes capable node", "true", "node-0", []int{1, 2}, "3", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settingtest.MergeDelegatedSettings(t, map[string]string{settings.InstanceGeneralResourcesOvercommit.Name(): tc.overcommit})
+			it := &worker.InstanceType{
+				ObjectMeta: meta.ObjectMeta{Name: "gpu"},
+				Spec: workercore.InstanceTypeSpec{
+					Acceleratable: true, AcceleratorGroup: "nvidia-a10g",
+					UnitResources: workercore.InstanceTypeUnitResources{CPU: "8", RAM: "32Gi"},
+				},
+				Status: workercore.InstanceTypeStatus{Detail: sliceableDetail, Accelerator: workercore.InstanceTypeResource{
+					Capacity: resource.MustParse(tc.capacity), Remaining: resource.MustParse("2"), OnceMaxRequest: resource.MustParse("1"),
+				}},
+			}
+			objs := []ctrlcli.Object{it}
+			for i, n := range tc.cards {
+				name := fmt.Sprintf("node-%d", i)
+				labels := map[string]string{nodefeature.AcceleratableFeatureLabelPrefix + it.Spec.AcceleratorGroup: "true", systemname.ManagedLabelKey: "true"}
+				g := workercore.DevicesAllocationGroup{Manufacturer: "nvidia", ID: "a10g"}
+				for j := range n {
+					card := workercore.AcceleratorAllocation{ID: fmt.Sprintf("gpu-%d", j)}
+					if j == 0 {
+						card.Remaining = nodefeature.ResourceMaxUnits
+					}
+					g.Accelerators = append(g.Accelerators, card)
+				}
+				cpu, ram := "8", "64Gi"
+				if i == 1 {
+					cpu, ram = "16", "32Gi"
+				}
+				objs = append(objs, &workercore.Devices{
+					ObjectMeta: meta.ObjectMeta{Name: name, Labels: labels},
+					Status:     workercore.DevicesStatus{Groups: []workercore.DevicesAllocationGroup{g}},
+				},
+					&core.Node{ObjectMeta: meta.ObjectMeta{Name: name}, Status: core.NodeStatus{Allocatable: core.ResourceList{
+						core.ResourceCPU: resource.MustParse(cpu), core.ResourceMemory: resource.MustParse(ram),
+					}}})
+			}
+			w := newInstanceWebhook(objs...)
+			inst := webhookInstance("inst", it.Name)
+			inst.Spec.NodeName = tc.pin
+			inst.Spec.Resources = &workercore.InstanceResources{Accelerator: ptr.To(resource.MustParse("2"))}
+			require.NoError(t, w.Default(ctx, inst))
+			old := inst.DeepCopy()
+			old.Spec.Stop, old.Status.Phase = true, workerctrl.InstancePhaseStopped
+			submitted := inst.Spec.Resources.DeepCopy()
+			_, createErr := w.ValidateCreate(ctx, inst)
+			_, startErr := w.ValidateUpdate(ctx, old, inst)
+			for _, err := range []error{createErr, startErr} {
+				if tc.reject {
+					require.True(t, kerrors.IsInvalid(err), "%v", err)
+					assert.Contains(t, err.Error(), "single eligible node")
+				} else {
+					require.NoError(t, err)
+				}
+			}
+			// A refusal names the shortfall; it never reshapes the ask. Whatever the
+			// verdict, the user-confirmed resources come back byte-for-byte untouched —
+			// no silent downscale of the confirmed request.
+			assert.Equal(t, submitted, inst.Spec.Resources)
 		})
 	}
 }

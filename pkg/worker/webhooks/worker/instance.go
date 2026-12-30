@@ -164,7 +164,7 @@ func (r *InstanceWebhook) ValidateCreate(ctx context.Context, obj runtime.Object
 		return nil, kerrors.NewInvalid(workercore.Kind("Instance"), inst.Name, errs)
 	}
 
-	return nil, nil
+	return nil, r.validatePlacement(ctx, instType, inst)
 }
 
 func (r *InstanceWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Object) (ctrladmission.Warnings, error) {
@@ -328,6 +328,9 @@ func (r *InstanceWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj run
 				return nil, kerrors.NewInternalError(fmt.Errorf("instance type %s is not ready yet; retry", instType.Name))
 			}
 			errs = append(errs, validateResourceRequests(instType, inst.Spec.Resources)...)
+			if len(errs) == 0 {
+				return nil, r.validatePlacement(ctx, instType, inst)
+			}
 		}
 	}
 
@@ -639,6 +642,22 @@ func (r *InstanceWebhook) validateNodePin(ctx context.Context, nodeName string) 
 	return nil, nil
 }
 
+func (r *InstanceWebhook) validatePlacement(ctx context.Context, it *worker.InstanceType, inst *workercore.Instance) error {
+	if it == nil || inst.Spec.Resources == nil {
+		return nil
+	}
+	reason, err := workerctrl.InstancePlacementRejection(ctx, r.Client, it, inst)
+	if err != nil {
+		return kerrors.NewInternalError(err)
+	}
+	if reason != "" {
+		return kerrors.NewInvalid(workercore.Kind("Instance"), inst.Name, field.ErrorList{
+			field.Invalid(field.NewPath("spec.resources"), inst.Spec.Resources, reason),
+		})
+	}
+	return nil
+}
+
 func (r *InstanceWebhook) ValidateDelete(ctx context.Context, obj runtime.Object) (ctrladmission.Warnings, error) {
 	return nil, nil
 }
@@ -771,7 +790,8 @@ func (r *InstanceWebhook) Default(ctx context.Context, obj runtime.Object) error
 			if accC == 0 {
 				accC = 1
 			}
-			if withGeneralOvercommit || instRess.CPU.IsZero() {
+			// Overcommit scales Pod requests, not the declared limits.
+			if instRess.CPU.IsZero() {
 				instRess.CPU, err = quantityx.StringMultiply(instType.Spec.UnitResources.CPU, accC)
 				if err != nil {
 					return field.InternalError(
@@ -780,7 +800,7 @@ func (r *InstanceWebhook) Default(ctx context.Context, obj runtime.Object) error
 					)
 				}
 			}
-			if withGeneralOvercommit || instRess.RAM.IsZero() {
+			if instRess.RAM.IsZero() {
 				instRess.RAM, err = quantityx.StringMultiply(instType.Spec.UnitResources.RAM, accC)
 				if err != nil {
 					return field.InternalError(
@@ -1088,9 +1108,7 @@ func validatePartitionedAcceleratorRequest(
 //
 // The ceiling is Capacity rather than OnceMaxRequest because the latter counts the cards free right
 // now: bounding by it refused every Instance submitted while the pool was busy, where the request
-// should wait in the queue. Capacity sums the whole pool, so a request larger than the largest node
-// but within the total is admitted and stays queued; the status carries no per-node capacity to
-// bound it tighter.
+// should wait in the queue. The separate placement check reads the per-node inventory.
 func validateExclusiveAcceleratorRequest(
 	instType *worker.InstanceType, instRess *workercore.InstanceResources,
 ) field.ErrorList {

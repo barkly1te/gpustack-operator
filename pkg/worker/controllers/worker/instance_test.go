@@ -32,6 +32,7 @@ import (
 	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/setting/settingtest"
 	"gpustack.ai/gpustack/pkg/systemmeta"
+	"gpustack.ai/gpustack/pkg/utils/json"
 )
 
 // qty parses a quantity for terse fixture construction.
@@ -2420,6 +2421,100 @@ func TestInstance_AddContainerCapabilities(t *testing.T) {
 			addContainerCapabilities(sc, c.add...)
 			require.NotNil(t, sc.Capabilities)
 			assert.Equal(t, c.want, sc.Capabilities.Add)
+		})
+	}
+}
+
+func TestInstanceWholeCardPod(t *testing.T) {
+	for _, tc := range []struct{ overcommit, cpu, ram, storage string }{
+		{"true", "1600m", "8Gi", "2Gi"},
+		{"false", "16", "64Gi", "16Gi"},
+	} {
+		t.Run(tc.overcommit, func(t *testing.T) {
+			settingtest.MergeDelegatedSettings(t, map[string]string{"instance-general-resources-overcommit": tc.overcommit})
+			inst, it, _ := newInstanceServiceFixture()
+			it.Spec.Acceleratable = true
+			it.Status.Detail = slicedDetail("nvidia", true)
+			inst.Spec.Resources = &workercore.InstanceResources{CPU: qty("16"), RAM: qty("64Gi"), LocalStorage: qty("16Gi"), Accelerator: ptr.To(qty("2"))}
+			cli := buildInstanceClient()
+			r := &InstanceReconciler{Client: cli, APIReader: cli}
+			pod := r.convertPodFromInstance(context.Background(), inst, it, nil)
+			require.Len(t, pod.Spec.Containers, 1)
+			main := pod.Spec.Containers[0]
+			require.Equal(t, "main", main.Name)
+			key := nodefeature.GetAcceleratableResourceName("nvidia", workercore.DeviceAllocationModeExclusive)
+			assertResourceList(t, core.ResourceList{
+				core.ResourceCPU: qty(tc.cpu), core.ResourceMemory: qty(tc.ram),
+				core.ResourceEphemeralStorage: qty(tc.storage), key: qty("2"),
+			}, main.Resources.Requests, "requests")
+			assertResourceList(t, core.ResourceList{
+				core.ResourceCPU: qty("16"), core.ResourceMemory: qty("64Gi"),
+				core.ResourceEphemeralStorage: qty("16Gi"), key: qty("2"),
+			}, main.Resources.Limits, "limits")
+		})
+	}
+}
+
+func TestInstanceWholeCardReadiness(t *testing.T) {
+	devs := []workercore.Devices{
+		nodeDevicesWithCapability("a", unpartitionedCard(cardFree()), unpartitionedCard(cardExclusive())),
+		nodeDevicesWithCapability("b", unpartitionedCard(cardExclusive()), unpartitionedCard(cardFree())),
+	}
+	view, _, _, _ := getAcceleratorResources(devs, testAcceleratorKey)
+	wantView(t, view, 1, 2, 4, "whole cards")
+	for _, tc := range []struct {
+		name, node, container string
+		ids                   []string
+		sliced, ready         bool
+	}{
+		{"queued replacement", "", "main", nil, false, false},
+		{"no annotation", "a", "main", nil, false, false},
+		{"partial", "a", "main", []string{"a"}, false, false},
+		{"duplicate", "a", "main", []string{"a", "a"}, false, false},
+		{"sidecar", "a", "sshd", []string{"a", "b"}, false, false},
+		{"logical slices", "a", "main", []string{"a", "b"}, true, false},
+		{"exclusive pair", "a", "main", []string{"a", "b"}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			inst, it, _ := newInstanceServiceFixture()
+			it.Spec.Acceleratable, it.Spec.AcceleratorGroup = true, testAcceleratorKey
+			it.Status.Detail, it.Status.Accelerator = slicedDetail("nvidia", true), view
+			inst.Spec.Resources.Accelerator = ptr.To(qty("2"))
+			cli := buildInstanceClient(inst, it, &core.Node{ObjectMeta: meta.ObjectMeta{Name: "a"}})
+			reconcileInstanceUntilSettled(t, cli)
+			pod := new(core.Pod)
+			require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKeyFromObject(inst), pod))
+			pod.Spec.NodeName = tc.node
+			group := workercore.DevicesAllocationGroup{ID: "a10g", Manufacturer: "nvidia"}
+			for _, id := range tc.ids {
+				card := cardExclusive()
+				card.ID = id
+				if tc.sliced {
+					card.Mode = workercore.DeviceAllocationModeSliced
+				}
+				group.Accelerators = append(group.Accelerators, card)
+			}
+			if tc.ids != nil {
+				grants := deviceplugin.PodAllocations{tc.container: {Devices: workercore.DevicesStatus{Groups: []workercore.DevicesAllocationGroup{group}}}}
+				pod.Annotations = map[string]string{deviceplugin.AllocatedAcceleratorAnnoKey: string(json.MustMarshal(grants))}
+			}
+			require.NoError(t, cli.Update(ctx, pod))
+			if tc.node != "" {
+				setInstancePodRunning(t, cli)
+			}
+			old := getInstance(t, cli)
+			old.Status = workercore.InstanceStatus{Phase: InstancePhaseReady, NodeName: "old", Allocations: []workercore.DevicesAllocationGroup{{ID: "old"}}}
+			require.NoError(t, cli.Status().Update(ctx, old))
+			reconcileInstanceUntilSettled(t, cli)
+			st := getInstance(t, cli).Status
+			assert.Equal(t, tc.ready, st.Phase == InstancePhaseReady, st.PhaseMessage)
+			assert.Equal(t, tc.node, st.NodeName)
+			if tc.ready {
+				assert.Equal(t, []workercore.DevicesAllocationGroup{group}, st.Allocations)
+			} else {
+				assert.Empty(t, st.Allocations)
+			}
 		})
 	}
 }

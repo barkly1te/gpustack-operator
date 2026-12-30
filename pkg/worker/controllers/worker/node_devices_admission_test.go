@@ -2893,6 +2893,22 @@ func TestNodeDevicesAdmission_ReadsTheNodeTASAssigned(t *testing.T) {
 			want:     kueue.CheckStateRetry,
 			wantIn:   `"host-a"`,
 		},
+		{
+			name:     "exclusive asking two cards on the node with both cards free is ready",
+			free:     map[string][]int32{"node-a": {whole, whole}},
+			requests: core.ResourceList{core.ResourceName(base): resource.MustParse("2")}, pods: 1,
+			assigned: map[string]int32{"host-a": 1},
+			want:     kueue.CheckStateReady,
+			wantIn:   `the node "host-a" Kueue assigned has enough free cards`,
+		},
+		{
+			name:     "two nodes each keeping one free card cannot pair into one Pod's two exclusive cards",
+			free:     map[string][]int32{"node-a": {whole}, "node-b": {whole}},
+			requests: core.ResourceList{core.ResourceName(base): resource.MustParse("2")}, pods: 1,
+			assigned: map[string]int32{"host-a": 1},
+			want:     kueue.CheckStateRetry,
+			wantIn:   `"host-a"`,
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

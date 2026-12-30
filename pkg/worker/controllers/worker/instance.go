@@ -591,6 +591,7 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 		// Update the NodeName and HostIPs in the Instance status.
 		if instStatus.NodeName != pod.Spec.NodeName {
+			instStatus.HostIPs = nil
 			// Fetch the backing Node.
 			nd := new(core.Node)
 			err = r.Client.Get(ctx, ctrlcli.ObjectKey{Name: pod.Spec.NodeName}, nd,
@@ -625,11 +626,20 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 				})
 			}
 		}
-
-		// Update the Allocations in the Instance status if not exists.
-		if len(instStatus.Allocations) == 0 {
-			instStatus.Allocations = deviceplugin.AllocatedAcceleratorGroupsOf(pod)
+	} else {
+		// A replacement Pod can already be pending when the informer delivers its first event.
+		instStatus.Allocations = nil
+		instStatus.NodeName = ""
+		instStatus.HostIPs, instStatus.PodIPs = nil, nil
+	}
+	if wholeCardRequest(inst.Spec.Resources) {
+		instStatus.Allocations = wholeCardAllocation(pod, instType.Spec.AcceleratorGroup, inst.Spec.Resources.Accelerator.Value())
+		if instStatus.Phase == InstancePhaseReady && len(instStatus.Allocations) == 0 {
+			instStatus.Phase = InstancePhaseStarting
+			instStatus.PhaseMessage = "Waiting for the current Pod's exclusive accelerator allocation on one node"
 		}
+	} else if pod.Status.Phase == core.PodRunning {
+		instStatus.Allocations = deviceplugin.AllocatedAcceleratorGroupsOf(pod)
 	}
 
 	if kubemeta.DeepEqual(&inst.Status, instStatus) {
@@ -863,6 +873,15 @@ func (r *InstanceReconciler) convertPodFromInstance(
 		if term := w.placementPreference(ctx, r.Client); term != nil {
 			preferred[w.Render.ManifestDigest] = true
 			injectModelPlacementPreference(pod, term)
+		}
+	}
+
+	// An ephemeral Instance keeps its UID across starts. Snapshot only the server's
+	// run label at Pod creation; never retag an existing Pod on reconcile.
+	const runLabel = "gpustack.ai/run-id"
+	if inst.Spec.Volume.Ephemeral != nil && inst.Spec.Volume.Persistent == nil {
+		if run := inst.Labels[runLabel]; len(run) == 32 && strings.Trim(run, "0123456789abcdef") == "" {
+			pod.Labels[runLabel] = run
 		}
 	}
 
@@ -1594,4 +1613,91 @@ func InstanceTypeCardVRAMMib(instType *workercore.InstanceType) (int64, error) {
 		return 0, fmt.Errorf("instance type %s has non-positive memory %q", instType.Name, memStr)
 	}
 	return mib, nil
+}
+
+func wholeCardRequest(r *workercore.InstanceResources) bool {
+	return r != nil && r.Accelerator != nil && r.Accelerator.Sign() > 0 &&
+		r.AcceleratorSlicedMemoryPercentage == 0 && r.AcceleratorSlicedCoresPercentage == 0 &&
+		r.AcceleratorPartitionedProfile == ""
+}
+
+// InstancePlacementRejection reports a proven whole-card placement mismatch for a validated
+// request. Incomplete inventories and temporary contention are left to the scheduler.
+func InstancePlacementRejection(
+	ctx context.Context, reader ctrlcli.Reader, it *worker.InstanceType, inst *workercore.Instance,
+) (string, error) {
+	r := inst.Spec.Resources
+	if !it.Spec.Acceleratable || !wholeCardRequest(r) || it.Spec.AcceleratorGroup == "" {
+		return "", nil
+	}
+	sel := poolDevicesSelector(instanceTypeScheduleLabels(ctx, (*workercore.InstanceType)(it)))
+	list := new(workercore.DevicesList)
+	if err := reader.List(ctx, list, ctrlcli.MatchingLabels(sel), ctrlcli.UnsafeDisableDeepCopy); err != nil {
+		return "", fmt.Errorf("list instance pool devices: %w", err)
+	}
+	overcommit := settings.InstanceGeneralResourcesOvercommit.ShouldValueBool(ctx)
+	req := getResourceRequirements(r, it, true, overcommit, false, false).Requests
+	var total int64
+	var sawCandidate bool
+	for i := range list.Items {
+		dev := &list.Items[i]
+		// Use installed exclusive capacity, including busy cards, never the free view.
+		exclusive, _, _, _ := getAcceleratorResources(list.Items[i:i+1], it.Spec.AcceleratorGroup)
+		total += exclusive.Capacity.Value()
+		if inst.Spec.NodeName != "" && inst.Spec.NodeName != dev.Name {
+			continue
+		}
+		sawCandidate = true
+		if exclusive.Capacity.Cmp(*r.Accelerator) < 0 {
+			continue
+		}
+		nd := new(core.Node)
+		if err := reader.Get(ctx, ctrlcli.ObjectKey{Name: dev.Name}, nd); err != nil {
+			if kerrors.IsNotFound(err) {
+				return "", nil
+			}
+			return "", fmt.Errorf("get instance pool node: %w", err)
+		}
+		cpu, cpuKnown := nd.Status.Allocatable[core.ResourceCPU]
+		ram, ramKnown := nd.Status.Allocatable[core.ResourceMemory]
+		if (!cpuKnown || cpu.Cmp(req[core.ResourceCPU]) >= 0) && (!ramKnown || ram.Cmp(req[core.ResourceMemory]) >= 0) {
+			return "", nil
+		}
+	}
+	if !sawCandidate || it.Status.Accelerator.Capacity.CmpInt64(total) != 0 {
+		return "", nil
+	}
+	return fmt.Sprintf("no single eligible node of instance type %s can fit %s whole accelerators, CPU request %s and RAM request %s",
+		it.Name, r.Accelerator, req.Cpu(), req.Memory()), nil
+}
+
+// Only main's allocation on the running Pod can establish the exclusive grant. The
+// visibility sidecar, queue admission and an earlier Pod's status are not evidence.
+func wholeCardAllocation(pod *core.Pod, pool string, count int64) []workercore.DevicesAllocationGroup {
+	if pod.Status.Phase != core.PodRunning || pod.Spec.NodeName == "" {
+		return nil
+	}
+	grants, err := deviceplugin.AllocatedAcceleratorsOf(pod)
+	if err != nil {
+		return nil
+	}
+	groups := grants["main"].Devices.Groups
+	ids := make(map[string]bool)
+	for i := range groups {
+		g := &groups[i]
+		if !acceleratorGroupMatches(g.Manufacturer, g.ID, pool) {
+			return nil
+		}
+		for j := range g.Accelerators {
+			a := &g.Accelerators[j]
+			if a.Mode != workercore.DeviceAllocationModeExclusive || a.ID == "" || ids[a.ID] {
+				return nil
+			}
+			ids[a.ID] = true
+		}
+	}
+	if int64(len(ids)) != count {
+		return nil
+	}
+	return groups
 }
