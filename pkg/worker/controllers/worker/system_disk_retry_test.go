@@ -35,7 +35,6 @@ func TestSystemDiskCancelQuotaDenied(t *testing.T) {
 	ctx := t.Context()
 	withInstancePersistentVolumePlacement(t, false)
 	inst, r, _ := diskFixture(t)
-	t.Setenv(diskRequest, "100Gi")
 	_, typ, queue := newInstanceServiceFixture()
 	require.NoError(t, r.Client.Create(ctx, typ))
 	require.NoError(t, r.Client.Create(ctx, queue))

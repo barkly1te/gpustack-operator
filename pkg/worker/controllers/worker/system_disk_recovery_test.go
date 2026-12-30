@@ -42,7 +42,6 @@ func firstClaimFixture(t *testing.T, response error) (*workercore.Instance, *fir
 	t.Helper()
 	withInstancePersistentVolumePlacement(t, false)
 	inst, r, _ := diskFixture(t)
-	t.Setenv(diskRequest, "100Gi")
 	_, typ, queue := newInstanceServiceFixture()
 	require.NoError(t, r.Client.Create(t.Context(), typ))
 	require.NoError(t, r.Client.Create(t.Context(), queue))

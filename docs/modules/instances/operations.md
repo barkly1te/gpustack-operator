@@ -64,6 +64,12 @@ filesystem lock. If initialization wins, stop requires the normal flush.
 A bound private volume adds its required node affinity to the workspace placement constraints.
 Immediate binding waits for the volume before scheduling. Restart uses the original writable layer.
 
+Set `GPUSTACK_SYSTEM_DISK_REQUEST=50Gi` on both the admission webhook and the worker.
+Every new private claim requests exactly 50 GiB. An absent or different capacity blocks new
+allocations. Restarting reuses the original pinned claim, including legacy sizes. The instance's
+*`spec.resources.localStorage`* controls node-local storage separately. Enforce account quotas
+on the private storage class and disallow expansion there.
+
 Before enrollment, install the private runtime handler and pin `GPUSTACK_SYSTEM_DISK_SYNC_IMAGE`
 by digest to a build of `cmd/gpustack-disk-sync` with the binary at `/disk-sync`. The native sidecar
 mounts the private disk read-only and writes a cancellation marker in a separate `emptyDir` for
