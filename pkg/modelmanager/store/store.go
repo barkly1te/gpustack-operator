@@ -205,10 +205,14 @@ const (
 	MarkerKindForgeState = "ForgeState"
 )
 
-// IsPublished reports whether hex has a published tree. It reads only the marker, so the check a
-// mount makes is one stat whatever the tree's size.
+// IsPublished reports whether hex has a published tree. It requires both the marker and the tree
+// directory to exist: a marker without its tree is a broken replica, not a hit. The check reads two
+// stats regardless of the tree's size.
 func (s *Store) IsPublished(hex string) bool {
-	_, err := os.Stat(filepath.Join(s.root, publishedDir, hex, markerFile))
+	if _, err := os.Stat(filepath.Join(s.root, publishedDir, hex, markerFile)); err != nil {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(s.root, publishedDir, hex, treeDir))
 	return err == nil
 }
 
@@ -224,8 +228,8 @@ func (s *Store) ReadMarker(hex string) (Marker, error) {
 	return m, err
 }
 
-// Published lists the markers of every published tree. A directory without a marker is not a
-// published tree and is not listed.
+// Published lists the markers of every published tree. A directory without a marker or without its
+// tree is not a published tree and is not listed.
 func (s *Store) Published() ([]Marker, error) {
 	entries, err := os.ReadDir(filepath.Join(s.root, publishedDir))
 	if err != nil {
@@ -242,6 +246,10 @@ func (s *Store) Published() ([]Marker, error) {
 		}
 		if err != nil {
 			return nil, fmt.Errorf("published tree %s: %w", e.Name(), err)
+		}
+		// A marker without its tree is a broken replica, not published.
+		if _, err := os.Stat(filepath.Join(s.root, publishedDir, e.Name(), treeDir)); err != nil {
+			continue
 		}
 		markers = append(markers, m)
 	}
@@ -314,7 +322,10 @@ func (s *Store) trashUnreferenced(ctx context.Context, hex string) (string, erro
 			return "", nil
 		}
 	}
-	if !s.IsPublished(hex) {
+	// Check for the published directory's existence, not IsPublished: a broken replica (marker but no tree)
+	// can be reclaimed when unreferenced.
+	publishedPath := filepath.Join(s.root, publishedDir, hex)
+	if _, err := os.Stat(publishedPath); err != nil {
 		return "", nil
 	}
 
@@ -557,7 +568,18 @@ func (a *Attempt) Publish(m Marker) error {
 		return err
 	}
 
+	// If a broken replica exists at dst (marker but no tree), move it to trash before publishing.
 	dst := filepath.Join(a.store.root, publishedDir, a.Hex)
+	if _, err := os.Stat(dst); err == nil {
+		// Check if this is a valid published record or a broken replica.
+		if !a.store.IsPublished(a.Hex) {
+			// Broken replica: move it to trash so the new publish can succeed.
+			trashPath := filepath.Join(a.store.root, trashDir, a.Hex+"-"+strconv.FormatInt(time.Now().UnixNano(), 10))
+			if err := os.Rename(dst, trashPath); err != nil {
+				return fmt.Errorf("move broken replica %s to trash: %w", a.Hex, err)
+			}
+		}
+	}
 	if err := os.Rename(dir, dst); err != nil {
 		return fmt.Errorf("publish %s: %w", a.Hex, err)
 	}
