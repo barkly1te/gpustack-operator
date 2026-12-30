@@ -26,9 +26,10 @@ import (
 // condition at ready.
 func placementStore(node string, state workercore.NodeModelStoreModelState, ready meta.ConditionStatus) *workercore.NodeModelStore {
 	nms := &workercore.NodeModelStore{
-		ObjectMeta: meta.ObjectMeta{Name: node},
+		ObjectMeta: meta.ObjectMeta{Name: node, Generation: 1},
 		Status: workercore.NodeModelStoreStatus{
-			Models: []workercore.NodeModelStoreModel{{Digest: testArtifactDigest, State: state}},
+			ObservedGeneration: 1,
+			Models:             []workercore.NodeModelStoreModel{{Digest: testArtifactDigest, State: state}},
 		},
 	}
 	if ready != "" {
@@ -156,16 +157,16 @@ func TestModelPlacementPreferenceCandidates(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			cli := newModelDeploymentClient(c.objs...)
 
-			term := modelPlacementPreference(context.Background(), cli, testArtifactDigest)
+			terms := modelPlacementPreference(context.Background(), cli, testArtifactDigest, 0, &placementRates{})
 			if c.want == nil {
-				assert.Nil(t, term, "no candidate adds no term")
+				assert.Empty(t, terms, "no candidate adds no term")
 				return
 			}
-			require.NotNil(t, term)
-			assert.Equal(t, int32(modelPlacementPreferenceWeight), term.Weight)
+			require.Len(t, terms, 1)
+			assert.Equal(t, int32(modelPlacementPreferenceWeight), terms[0].Weight)
 			assert.Equal(t, []core.NodeSelectorRequirement{
 				{Key: core.LabelHostname, Operator: core.NodeSelectorOpIn, Values: c.want},
-			}, term.Preference.MatchExpressions)
+			}, terms[0].Preference.MatchExpressions)
 		})
 	}
 }
@@ -206,7 +207,9 @@ func TestModelPlacementPreferenceOrderAndCap(t *testing.T) {
 			})
 		}
 
-		assert.Equal(t, want, modelPlacementHostnames(candidates), "seed %d", seed)
+		terms := modelPlacementTerms(candidates)
+		require.Len(t, terms, 1)
+		assert.Equal(t, want, terms[0].Preference.MatchExpressions[0].Values, "seed %d", seed)
 	}
 }
 
@@ -293,13 +296,13 @@ func TestModelPlacementPreferenceResolve(t *testing.T) {
 
 			w, err := resolveModelArtifactWeights(context.Background(), cli, "team-a", "qwen", 1, c.nodeOnly, nil)
 			require.NoError(t, err)
-			term := w.placementPreference(context.Background(), cli)
+			terms := w.placementPreference(context.Background(), cli, &placementRates{})
 			if !c.want {
-				assert.Nil(t, term)
+				assert.Empty(t, terms)
 				return
 			}
-			require.NotNil(t, term)
-			assert.Equal(t, []string{"n1"}, term.Preference.MatchExpressions[0].Values)
+			require.Len(t, terms, 1)
+			assert.Equal(t, []string{"n1"}, terms[0].Preference.MatchExpressions[0].Values)
 		})
 	}
 }

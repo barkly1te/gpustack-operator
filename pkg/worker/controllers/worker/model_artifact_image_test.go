@@ -196,7 +196,7 @@ func TestModelPlacementImagePreference(t *testing.T) {
 		pvc := &modelArtifactWeights{Render: &ModelDeploymentArtifactRender{
 			Delivery: workercore.ModelDeploymentModelDeliveryPVC, ClaimName: "models",
 		}}
-		assert.Nil(t, pvc.placementPreference(context.Background(),
-			ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).Build()))
+		assert.Empty(t, pvc.placementPreference(context.Background(),
+			ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).Build(), &placementRates{}))
 	})
 }

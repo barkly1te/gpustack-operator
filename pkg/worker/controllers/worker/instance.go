@@ -50,6 +50,7 @@ import (
 //     belongs to the Instance rather than to the Pod, so it survives a stop and keeps its allocated node ports.
 //   - Update the Instance status based on the backing Pod status for better visibility and stability.
 type InstanceReconciler struct {
+	placement placementRates
 	Client    ctrlcli.Client
 	APIReader ctrlcli.Reader
 }
@@ -860,9 +861,9 @@ func (r *InstanceReconciler) convertPodFromInstance(
 		if w.Render == nil || preferred[w.Render.ManifestDigest] {
 			continue
 		}
-		if term := w.placementPreference(ctx, r.Client); term != nil {
+		if terms := w.placementPreference(ctx, r.Client, &r.placement); len(terms) > 0 {
 			preferred[w.Render.ManifestDigest] = true
-			injectModelPlacementPreference(pod, term)
+			injectModelPlacementPreference(pod, terms...)
 		}
 	}
 
@@ -1139,6 +1140,7 @@ func (r *InstanceReconciler) SetupController(_ context.Context, opts controller.
 
 	return ctrl.NewControllerManagedBy(opts.Manager).
 		Named("instance").
+		Watches(&workercore.NodeModelStore{}, r.placement.handler(time.Now)).
 		For(
 			&workercore.Instance{},
 			ctrlbuilder.WithPredicates(
@@ -1158,6 +1160,7 @@ func (r *InstanceReconciler) SetupController(_ context.Context, opts controller.
 				ctrlpredicate.NewPredicateFuncs(func(obj ctrlcli.Object) bool {
 					return systemmeta.MatchResource(obj, "instances")
 				}),
+				placementBinding(ctrllog.Log),
 			),
 		).
 		Watches(

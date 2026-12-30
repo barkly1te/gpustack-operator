@@ -141,9 +141,10 @@ defines the implicit hostname level.
 ## Node-delivered model placement
 
 When the worker creates a `Pod` whose hub weights the node delivers (a `ModelDeployment`
-replica under `Node` delivery, or an `Instance`), it adds one preferred node-affinity term per
-digest. The term names, by `kubernetes.io/hostname`, the nodes whose
-[`NodeModelStore`](model-delivery-node-store.md) lists that digest `Ready`.
+replica under `Node` delivery, or an `Instance`), it scores up to 16 hostnames per digest.
+A current, ready [`NodeModelStore`](model-delivery-node-store.md) and registered CSI driver are required.
+The worker divides remaining bytes by the progress rate between two updates 5 to 120 seconds apart,
+bounded by any positive download limit. Downloads without a valid sample in the last 90 seconds get no preference.
 
 Kueue copies the `Pod`'s affinity into the PodSet. With `TASRespectNodeAffinityPreferred` on, the
 chart's default, *TAS* ranks the nodes with room by that score before its usual packing order: hot
@@ -151,16 +152,15 @@ nodes take as many of the PodSet's `Pod`s as fit, and the rest go where capacity
 node is skipped, and nothing waits for one. kube-scheduler gets the `Pod` with a hostname already
 selected, so it has nothing left to score.
 
-A node counts while three things hold: its store lists the digest `Ready`, the store's `Ready`
-condition is `True`, and its `CSINode` lists `model.csi.gpustack.ai` now. A store the plugin left
-behind keeps a stale `Ready`, so it does not count. A term names at most 16 nodes, keeping those
-that mount the digest now, then the most recently used, then by name. A digest no node holds adds no
-term.
+To include disk reads, supply a measured `modelstore.gpustack.ai/read-sample` JSON annotation on each store:
+`medium` (`SSD` or `HDD`), store `generation`, `bytes` read, elapsed `millis` and completion `unix` seconds.
+Unless every candidate has a sample from the last ten minutes, only transfer time counts. A complete copy wins ties.
+On binding, compare `preferredHostnameScores` with `actualNode` in the worker log. Node names may differ from hostnames.
 
 > **Why at creation, not in the render** — the render feeds a replica's spec hash, so a preference
 > inside it would recreate every replica each time a download finished. Added at creation, it stays
 > as it was for the `Pod`'s life, and a change in which nodes hold the weights rolls nothing. Every
-> member of a replica created in one pass carries the same term, since Kueue builds the PodSet from
+> member of a replica created in one pass carries the same terms, since Kueue builds the PodSet from
 > one member's spec.
 
 A `Pod` carrying `kueue.x-k8s.io/podset-preferred-topology` gets no term: with `TASBalancedPlacement`

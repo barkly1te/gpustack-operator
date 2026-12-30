@@ -71,6 +71,7 @@ import (
 // degenerate every rollout into recreate-everything. The admission chain keys on Pods, and a plain
 // Pod is a first-class citizen of it.
 type ModelDeploymentReconciler struct {
+	placement placementRates
 	Client    ctrlcli.Client
 	APIReader ctrlcli.Reader
 	Recorder  ctrlrecord.EventRecorder
@@ -1365,17 +1366,17 @@ func (r *ModelDeploymentReconciler) convergeModelDeployment(
 
 	// The placement preference is read once for every member this pass creates, and not at all by a
 	// pass that creates none.
-	var preference *core.PreferredSchedulingTerm
+	var preference []*core.PreferredSchedulingTerm
 	for _, ordinals := range createOrdinals {
 		if len(ordinals) > 0 {
-			preference = weights.placementPreference(ctx, r.Client)
+			preference = weights.placementPreference(ctx, r.Client, &r.placement)
 			break
 		}
 	}
-	if preference == nil {
+	if len(preference) == 0 {
 		for _, created := range partialCreates {
 			if len(created) > 0 {
-				preference = weights.placementPreference(ctx, r.Client)
+				preference = weights.placementPreference(ctx, r.Client, &r.placement)
 				break
 			}
 		}
@@ -1431,7 +1432,7 @@ func (r *ModelDeploymentReconciler) convergeModelDeployment(
 				// hold the digest or serve its source, which are GPU nodes, and the tokenizer's own
 				// preference is the router's leg, already in its rendered spec.
 				if ModelDeploymentEffectiveRoleKind(role) != workercore.ModelDeploymentRoleKindTokenize {
-					injectModelPlacementPreference(pod, preference)
+					injectModelPlacementPreference(pod, preference...)
 				}
 				if err = r.Client.Create(ctx, pod); err != nil {
 					logger.Error(err, "create replica member",
@@ -1466,7 +1467,7 @@ func (r *ModelDeploymentReconciler) convergeModelDeployment(
 			// The same exemption as a whole replica's member above: a tokenizer follows the
 			// router, never the nodes holding the weights.
 			if ModelDeploymentEffectiveRoleKind(role) != workercore.ModelDeploymentRoleKindTokenize {
-				injectModelPlacementPreference(pod, preference)
+				injectModelPlacementPreference(pod, preference...)
 			}
 			if err = r.Client.Create(ctx, pod); err != nil {
 				logger.Error(err, "create the missing member of a partial replica",
@@ -3532,6 +3533,7 @@ func (r *ModelDeploymentReconciler) SetupController(ctx context.Context, opts co
 
 	return ctrl.NewControllerManagedBy(opts.Manager).
 		Named("modeldeployment").
+		Watches(&workercore.NodeModelStore{}, r.placement.handler(time.Now)).
 		For(
 			&workercore.ModelDeployment{},
 			ctrlbuilder.WithPredicates(
@@ -3549,6 +3551,7 @@ func (r *ModelDeploymentReconciler) SetupController(ctx context.Context, opts co
 			&core.Pod{},
 			ctrlbuilder.WithPredicates(
 				ctrlpredicate.NewPredicateFuncs(modelDeploymentOwnedResource),
+				placementBinding(ctrllog.Log),
 			),
 		).
 		Owns(
